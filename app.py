@@ -91,32 +91,38 @@ def subir_foto_a_drive(drive_service, archivo_subido, nombre_maquina: str, nro_a
     archivo_creado = drive_service.files().create(body=file_metadata, media_body=media, fields="id, webViewLink").execute()
     return archivo_creado.get("webViewLink", "")
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=300)
 def cargar_datos(_gc, nombre_sheet: str) -> dict:
     ss = _gc.open(nombre_sheet)
     objetos_maquinas = {}
-    for ws in ss.worksheets():
-        filas = ws.get_all_values()
+    
+    # Obtiene los nombres de todas las pestañas en 1 lectura de metadatos
+    hojas = ss.worksheets()
+    if not hojas:
+        return objetos_maquinas
+        
+    # Descarga TODAS las pestañas en una única llamada por lotes (1 sola lectura de cuota)
+    rangos = [f"'{ws.title}'" for ws in hojas]
+    respuesta_lote = ss.values_batch_get(rangos)
+    value_ranges = respuesta_lote.get("valueRanges", [])
+    
+    for ws, vr in zip(hojas, value_ranges):
+        filas = vr.get("values", [])
         lista_rep = []
-        for f in filas[1:]: # Salta encabezados
+        for f in filas[1:]:  # Salta encabezados
             if len(f) >= 4 and any(f):
-                f_pad = f + [""] * (8 - len(f))
-                try:
-                    cant = float(str(f_pad[5]).replace(",", ".")) if f_pad[5] else 0.0
-                except ValueError:
-                    cant = 0.0
                 lista_rep.append(MovimientoRepuesto(
                     area_maquina=ws.title,
-                    nro_documento=f_pad[0],
-                    fecha_contabilizacion=f_pad[1],
-                    nro_articulo=f_pad[2],
-                    descripcion_articulo=f_pad[3],
-                    sinonimos=f_pad[4],
-                    cantidad=cant,
-                    problema=f_pad[6],
-                    link_referencia=f_pad[7]
+                    nro_documento=f[0] if len(f) > 0 else "",
+                    fecha_contabilizacion=f[1] if len(f) > 1 else "",
+                    nro_articulo=f[2] if len(f) > 2 else "",
+                    descripcion_articulo=f[3] if len(f) > 3 else "",
+                    sinonimos=f[4] if len(f) > 4 else "",
+                    cantidad=float(f[5]) if len(f) > 5 and str(f[5]).replace('.', '', 1).isdigit() else 0.0,
+                    problema=f[6] if len(f) > 6 else "",
+                    link_referencia=f[7] if len(f) > 7 else ""
                 ))
-        objetos_maquinas[ws.title] = AreaOMaquina(nombre=ws.title, repuestos=lista_rep)
+        objetos_maquinas[ws.title] = Maquina(nombre=ws.title, movimientos=lista_rep)
     return objetos_maquinas
 
 # --- INTERFAZ VISUAL ---
