@@ -185,7 +185,7 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
         contenido.append(imagen_pil)
 
     import time
-    modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
+    modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.0-flash"]
     respuesta = None
     ultimo_error = None
 
