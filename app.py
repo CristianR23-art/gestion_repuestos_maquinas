@@ -180,15 +180,29 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
     }}
     """
 
-    contenido = [prompt]
-    if imagen_pil is not None:
-        contenido.append(imagen_pil)
+    import time
+    modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
+    respuesta = None
+    ultimo_error = None
 
-    respuesta = cliente_ia.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=contenido,
-        config=types.GenerateContentConfig(response_mime_type="application/json")
-    )
+    for modelo in modelos_respaldo:
+        try:
+            respuesta = cliente_ia.models.generate_content(
+                model=modelo,
+                contents=contenido,
+                config=types.GenerateContentConfig(response_mime_type="application/json")
+            )
+            break
+        except Exception as e:
+            ultimo_error = e
+            if "503" in str(e) or "429" in str(e):
+                time.sleep(1)
+                continue
+            raise e
+
+    if respuesta is None:
+        raise ultimo_error
+
     return json.loads(respuesta.text)
 
 # --- INTERFAZ PRINCIPAL ---
