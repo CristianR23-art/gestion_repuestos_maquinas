@@ -185,7 +185,7 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
         contenido.append(imagen_pil)
 
     respuesta = cliente_ia.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=contenido,
         config=types.GenerateContentConfig(response_mime_type="application/json")
     )
