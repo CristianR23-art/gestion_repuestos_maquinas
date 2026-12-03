@@ -122,7 +122,7 @@ def cargar_datos(_gc, nombre_sheet: str) -> dict:
                     problema=f[6] if len(f) > 6 else "",
                     link_referencia=f[7] if len(f) > 7 else ""
                 ))
-        objetos_maquinas[ws.title] = Maquina(nombre=ws.title, movimientos=lista_rep)
+        objetos_maquinas[ws.title] = lista_rep
     return objetos_maquinas
 
 # --- INTERFAZ VISUAL ---
