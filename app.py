@@ -316,16 +316,23 @@ def generar_sinonimos_con_ia(nro_articulo: str, descripcion: str, problema: str 
 
     return respuesta.text.strip().rstrip(".")
 
-def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """
-    Agrupa por Nro. de Documento, interpreta rangos como pp(1-4), sp(5), tp(6),
-    asigna la pestaña de máquina exacta, extrae el problema individual de cada posición,
-    genera sinónimos con Gemini y crea los links de imágenes de referencia.
-    """
-    api_key = st.secrets.get("gemini_api_key", "")
-    cliente_ia = genai.Client(api_key=api_key) if api_key else None
+def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list) -> str:
+    """Detecta rápidamente a qué pestaña de máquina apunta el texto antes de llamar a la IA."""
+    defecto = "pedidos generales" if "pedidos generales" in lista_pestanas else lista_pestanas[0]
+    texto_buscar = f"{texto_comentario} {descripcion}".lower()
 
-    # 1. Mapeo flexible de columnas habituales en Excel/CSV
+    pestanas_ordenadas = sorted(
+        [p for p in lista_pestanas if p.lower() != "pedidos generales"],
+        key=len,
+        reverse=True
+    )
+    for pest in pestanas_ordenadas:
+        if pest.lower() in texto_buscar:
+            return pest
+    return defecto
+
+def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
+    """Normaliza columnas, fechas DD/MM/YYYY, posiciones y pre-asigna la máquina destino de todas las filas."""
     mapa_cols = {}
     for col in df_crudo.columns:
         c_low = str(col).lower().strip()
@@ -337,7 +344,7 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
             mapa_cols["posicion"] = col
         elif any(k in c_low for k in ["art", "cod", "material", "sku", "item"]):
             mapa_cols["nro_articulo"] = col
-        elif any(k in c_low for k in ["desc", "texto", "nombre", "repuesto"]):
+        elif any(k in c_low for k in ["desc", "texto", "nombre", "repuesto", "serv"]):
             mapa_cols["descripcion"] = col
         elif any(k in c_low for k in ["cant", "qty", "unid"]):
             mapa_cols["cantidad"] = col
@@ -350,18 +357,22 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
     contador_por_doc = {}
 
     for _, row in df_crudo.iterrows():
-        desc = str(row.get(mapa_cols.get("descripcion", ""), "")).strip()
-        art = str(row.get(mapa_cols.get("nro_articulo", ""), "")).strip()
-        if (not desc or desc == "nan") and (not art or art == "nan"):
+        desc_raw = row.get(mapa_cols.get("descripcion", ""), "")
+        art_raw = row.get(mapa_cols.get("nro_articulo", ""), "")
+
+        desc = "" if pd.isna(desc_raw) or str(desc_raw).strip().lower() in ("nan", "none") else str(desc_raw).strip()
+        art = "" if pd.isna(art_raw) or str(art_raw).strip().lower() in ("nan", "none") else str(art_raw).strip()
+
+        if not desc and not art:
             continue
-        desc = "" if desc == "nan" else desc
-        art = "" if art == "nan" else art
 
-        doc = str(row.get(mapa_cols.get("nro_documento", ""), "")).strip()
-        doc = "" if doc == "nan" else doc
+        doc_raw = row.get(mapa_cols.get("nro_documento", ""), "")
+        doc = "" if pd.isna(doc_raw) or str(doc_raw).strip().lower() in ("nan", "none") else str(doc_raw).strip()
+        if doc.endswith(".0"):
+            doc = doc[:-2]
 
-        # Calcular número de posición dentro del documento (1, 2, 3...)
-        if "posicion" in mapa_cols and str(row.get(mapa_cols["posicion"], "")).strip() not in ("", "nan"):
+        # Posición dentro del documento (1, 2, 3...)
+        if "posicion" in mapa_cols and not pd.isna(row.get(mapa_cols["posicion"], None)):
             try:
                 pos_item = int(float(str(row[mapa_cols["posicion"]]).strip()))
             except ValueError:
@@ -371,34 +382,48 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
             contador_por_doc[doc] = contador_por_doc.get(doc, 0) + 1
             pos_item = contador_por_doc[doc]
 
-        # Normalizar fecha a DD/MM/YYYY
-        f_raw = str(row.get(mapa_cols.get("fecha", ""), "")).strip()
-        f_parsed = parsear_fecha_ddmmyyyy(f_raw)
-        if f_parsed is None:
-            try:
-                f_parsed = pd.to_datetime(f_raw, dayfirst=True).date()
-            except Exception:
-                f_parsed = date.today()
+        # Normalizar fecha (soporta tanto 2026-10-20 00:00:00 como 20/10/2026)
+        f_val = row.get(mapa_cols.get("fecha", ""), "")
+        f_parsed = None
+        if isinstance(f_val, (datetime, date, pd.Timestamp)) and not pd.isna(f_val):
+            f_parsed = f_val.date() if hasattr(f_val, "date") else f_val
+        else:
+            f_str = str(f_val).strip()
+            if len(f_str) >= 10 and f_str[4] == "-" and f_str[7] == "-":
+                try:
+                    f_parsed = datetime.strptime(f_str[:10], "%Y-%m-%d").date()
+                except ValueError:
+                    pass
+            if f_parsed is None:
+                f_parsed = parsear_fecha_ddmmyyyy(f_str)
+            if f_parsed is None:
+                try:
+                    f_parsed = pd.to_datetime(f_str, dayfirst=True).date()
+                except Exception:
+                    f_parsed = date.today()
         fecha_str = f_parsed.strftime("%d/%m/%Y")
 
         # Normalizar cantidad
+        cant_val = row.get(mapa_cols.get("cantidad", ""), 1.0)
         try:
-            cant = float(str(row.get(mapa_cols.get("cantidad", ""), 1.0)).replace(",", "."))
+            cant = 0.0 if pd.isna(cant_val) else float(str(cant_val).replace(",", "."))
         except ValueError:
             cant = 1.0
 
-        prob_raw = str(row.get(mapa_cols.get("problema", ""), "")).strip()
-        prob_raw = "" if prob_raw == "nan" else prob_raw
+        prob_val = row.get(mapa_cols.get("problema", ""), "")
+        prob_raw = "" if pd.isna(prob_val) or str(prob_val).strip().lower() in ("nan", "none") else str(prob_val).strip()
 
-        sin_raw = str(row.get(mapa_cols.get("sinonimos", ""), "")).strip()
-        sin_raw = "" if sin_raw == "nan" else sin_raw
+        sin_val = row.get(mapa_cols.get("sinonimos", ""), "")
+        sin_raw = "" if pd.isna(sin_val) or str(sin_val).strip().lower() in ("nan", "none") else str(sin_val).strip()
 
         query_img = quote_plus(f"{art} {desc}".strip())
         link_img = f"https://www.google.com/search?tbm=isch&q={query_img}"
 
+        maquina_inicial = preclasificar_fila_rapida(prob_raw, desc, lista_pestanas)
+
         registros_base.append({
+            "Máquina Destino": maquina_inicial,
             "Pos.": pos_item,
-            "Pestaña Destino": "pedidos generales" if "pedidos generales" in lista_pestanas else lista_pestanas[0],
             "Nro. Documento": doc,
             "Fecha": fecha_str,
             "Nro. Artículo": art,
@@ -410,25 +435,41 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
         })
 
     df_resultado = pd.DataFrame(registros_base)
-    if df_resultado.empty or cliente_ia is None:
-        return df_resultado
 
-    # Propagar nota/observación si en el Excel solo venía escrita en la primera fila del documento
-    for doc_id, grupo in df_resultado.groupby("Nro. Documento", sort=False):
-        if doc_id:
-            notas_no_vacias = [n for n in grupo["Problema / Referencia"] if n.strip()]
-            if notas_no_vacias:
-                nota_completa = notas_no_vacias[0]
-                for idx in grupo.index:
-                    if not df_resultado.at[idx, "Problema / Referencia"].strip():
-                        df_resultado.at[idx, "Problema / Referencia"] = nota_completa
+    # Propagar nota/comentario si solo venía en la primera fila de un documento
+    if not df_resultado.empty:
+        for doc_id, grupo in df_resultado.groupby("Nro. Documento", sort=False):
+            if doc_id:
+                notas_no_vacias = [n for n in grupo["Problema / Referencia"] if n.strip()]
+                if notas_no_vacias:
+                    nota_completa = notas_no_vacias[0]
+                    for idx in grupo.index:
+                        if not df_resultado.at[idx, "Problema / Referencia"].strip():
+                            df_resultado.at[idx, "Problema / Referencia"] = nota_completa
 
-    # 2. Procesar en bloques de hasta 20 ítems para interpretar pp(1-4), sp(5), tp(6), etc.
+    return df_resultado
+
+def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
+    """Refina la máquina destino por posición (pp/sp/tp/destino), limpia el motivo y genera sinónimos con IA."""
+    api_key = st.secrets.get("gemini_api_key", "")
+    if not api_key or df_base.empty:
+        return df_base
+
+    cliente_ia = genai.Client(api_key=api_key)
+    df_resultado = df_base.copy()
+
     modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.0-flash"]
     indices_todos = list(df_resultado.index)
-    tamano_lote = 20
+    tamano_lote = 25
+    total_lotes = (len(indices_todos) + tamano_lote - 1) // tamano_lote
 
-    for inicio in range(0, len(indices_todos), tamano_lote):
+    barra = st.progress(0, text="Iniciando clasificación inteligente con IA...")
+
+    for num_lote, inicio in enumerate(range(0, len(indices_todos), tamano_lote), start=1):
+        barra.progress(
+            num_lote / total_lotes,
+            text=f"Analizando lote {num_lote} de {total_lotes} ({min(inicio + tamano_lote, len(indices_todos))}/{len(indices_todos)} artículos)..."
+        )
         lote_idx = indices_todos[inicio:inicio + tamano_lote]
         items_prompt = []
         for idx in lote_idx:
@@ -439,35 +480,31 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
                 "posicion_en_pedido": int(r["Pos."]),
                 "articulo": r["Nro. Artículo"],
                 "descripcion": r["Descripción"],
-                "texto_pedido_completo": r["Problema / Referencia"]
+                "comentario_pedido": r["Problema / Referencia"]
             })
 
         prompt = f"""
-        Eres un planificador de mantenimiento industrial experto en interpretar pedidos de repuestos.
-        Tienes esta lista EXACTA de pestañas de máquinas/áreas disponibles en Google Sheets:
+        Eres un planificador de mantenimiento industrial experto en clasificar pedidos de repuestos.
+        Lista EXACTA de pestañas de máquinas/áreas disponibles en Google Sheets:
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
-        Observa cómo el usuario redacta el campo "texto_pedido_completo":
-        - Usa prefijos como "pp(1):", "sp(2):", "tp(6):", o rangos como "pp(1-4):" que indican a qué posición o rango de posiciones ("posicion_en_pedido") dentro de ese "nro_documento" corresponde cada máquina o motivo.
-        - Ejemplo 1: "pp(1):Para cambio correctivo de termocuplas averiadas uniloy 2, zeta. sp(2):Uso para limpieza de repuestos, solicitar la pistola de aire con pulverizador. planta titese" -> La posición 1 va a la pestaña de Uniloy 2 (o Zeta) con problema "Para cambio correctivo de termocuplas averiadas", y la posición 2 va a la pestaña de Planta Titese (o pedidos generales si no existe) con problema "Uso para limpieza de repuestos, solicitar la pistola de aire con pulverizador".
-        - Ejemplo 2: "pp(1-4): conexion de bomba sistema PCI planta 5.1. sp(5): Reposicion de acople vulcan para bombas de vacio en planta 3. tp(6): Reposición de stock para reserva ante eventual fall. husky 4, planta 3" -> Las posiciones 1, 2, 3 y 4 van a la pestaña correspondiente a sistema PCI / planta 5.1; la posición 5 va a bombas de vacio / planta 3; la posición 6 va a husky 4.
+        Reglas para interpretar "comentario_pedido":
+        1. Puede decir "destino: Pavan 1, servicio de mantenimiento..." o "destino: aislacion de cañeria de aire, planta 5.1" -> asigna la pestaña correspondiente a esa máquina/planta.
+        2. Puede usar prefijos por posición dentro del documento: "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):" que indican qué posición ("posicion_en_pedido") va a cada máquina.
+           - Ejemplo: "pp(1):Para cambio correctivo de termocuplas averiadas uniloy 2, zeta. sp(2):Uso para limpieza de repuestos, solicitar la pistola de aire con pulverizador. planta titese" -> Posición 1 va a Uniloy 2 (o Zeta); Posición 2 va a Planta Titese (o "pedidos generales" si no existe esa pestaña).
+        3. Si no existe una pestaña específica para la máquina o área mencionada, usa "pedidos generales" (si está en la lista).
 
-        Para cada ítem de la lista:
-        1. "pestana": Elige el nombre EXACTO de la lista de pestañas que corresponda a esa posición según el texto (si menciona una máquina como "uniloy 2", "husky 4", "Pavan 1", busca su pestaña equivalente; si es general de planta o no hay pestaña específica para esa máquina, usa "pedidos generales" si existe en la lista).
-        2. "problema_limpio": Extrae ÚNICAMENTE el motivo/problema específico correspondiente a esa posición (sin arrastrar el texto de las otras posiciones del pedido).
-        3. "sinonimos": Genera entre 4 y 7 sinónimos técnicos o nombres alternativos usados en taller separados por comas.
+        Para cada ítem devuelve:
+        - "pestana": nombre EXACTO de la lista de pestañas.
+        - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de otras posiciones).
+        - "sinonimos": 4 a 7 sinónimos técnicos o nombres de taller separados por comas.
 
-        Ítems a analizar:
+        Ítems:
         {json.dumps(items_prompt, ensure_ascii=False)}
 
         Responde ÚNICAMENTE con un JSON válido (lista de objetos):
         [
-            {{
-                "id": 0,
-                "pestana": "nombre_exacto_de_pestana",
-                "problema_limpio": "motivo específico solo de esta posición",
-                "sinonimos": "sinonimo1, sinonimo2, sinonimo3"
-            }}
+            {{"id": 0, "pestana": "nombre_exacto", "problema_limpio": "motivo limpio", "sinonimos": "sin1, sin2, sin3"}}
         ]
         """
 
@@ -484,7 +521,7 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
                     if idx in df_resultado.index:
                         pest = sug.get("pestana", "")
                         if pest in lista_pestanas:
-                            df_resultado.at[idx, "Pestaña Destino"] = pest
+                            df_resultado.at[idx, "Máquina Destino"] = pest
                         prob_limpio = str(sug.get("problema_limpio", "")).strip()
                         if prob_limpio:
                             df_resultado.at[idx, "Problema / Referencia"] = prob_limpio
@@ -493,10 +530,11 @@ def procesar_lote_pedidos_con_ia(df_crudo: pd.DataFrame, lista_pestanas: list) -
                 break
             except Exception as e:
                 if "503" in str(e) or "429" in str(e):
-                    time.sleep(1.5)
+                    time.sleep(2.0)
                     continue
                 break
 
+    barra.empty()
     return df_resultado
 
 # --- INICIALIZACIÓN ---
@@ -865,9 +903,7 @@ with tab_importar:
     st.subheader("📥 Importación Masiva y Clasificación Automática por Máquina")
     st.markdown(
         "Sube un archivo **Excel (.xlsx, .xls)** o **CSV** con nuevos pedidos. "
-        "El sistema interpreta tus notas por posición (ej. `pp(1-4): ...`, `sp(5): ...`, `tp(6): ...`), "
-        "separa el motivo de cada ítem, genera los **sinónimos**, crea los **links de imágenes** "
-        "y los clasifica en las pestañas correspondientes de tu Google Sheet."
+        "Verás la **lista completa de todos los artículos y la máquina destino asignada** antes de confirmar la carga."
     )
 
     archivo_lote = st.file_uploader(
@@ -878,69 +914,90 @@ with tab_importar:
 
     if archivo_lote is not None:
         try:
-            if archivo_lote.name.endswith(".csv"):
-                df_subido = pd.read_csv(archivo_lote)
-            else:
-                df_subido = pd.read_excel(archivo_lote)
+            clave_archivo = f"{archivo_lote.name}_{archivo_lote.size}"
+            if st.session_state.get("archivo_lote_actual") != clave_archivo:
+                if archivo_lote.name.endswith(".csv"):
+                    df_subido = pd.read_csv(archivo_lote)
+                else:
+                    df_subido = pd.read_excel(archivo_lote)
 
-            st.write(f"**Vista previa del archivo cargado ({len(df_subido)} filas):**")
-            st.dataframe(df_subido.head(5), use_container_width=True)
+                df_preparado = preparar_dataframe_base(df_subido, list(maquinas.keys()))
+                st.session_state["archivo_lote_actual"] = clave_archivo
+                st.session_state["df_lote_listo"] = df_preparado
+                st.session_state["ia_aplicada_lote"] = False
 
-            if st.button("🤖 Procesar, Generar Sinónimos/Links y Clasificar", type="primary"):
-                with st.spinner("Analizando posiciones, generando sinónimos y asignando máquinas..."):
-                    df_procesado = procesar_lote_pedidos_con_ia(df_subido, list(maquinas.keys()))
+            df_actual = st.session_state["df_lote_listo"]
+
+            col_btn1, col_btn2 = st.columns([2, 2])
+            with col_btn1:
+                if st.button("🤖 Analizar Posiciones (pp/sp/tp), Generar Sinónimos y Clasificar con IA", type="primary", use_container_width=True):
+                    df_procesado = procesar_lote_pedidos_con_ia(df_actual, list(maquinas.keys()))
                     st.session_state["df_lote_listo"] = df_procesado
+                    st.session_state["ia_aplicada_lote"] = True
+                    st.rerun()
+
+            with col_btn2:
+                if st.session_state.get("ia_aplicada_lote"):
+                    st.success("✅ IA aplicada: destinos por posición y sinónimos generados.")
+                else:
+                    st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
+
+            # Resumen rápido de cuántos artículos van a cada máquina antes de darle OK
+            st.markdown(f"### 📋 Lista Previa Completa ({len(df_actual)} artículos listos para distribuir)")
+            conteo_destinos = df_actual["Máquina Destino"].value_counts()
+            resumen_texto = " | ".join([f"**{maq}:** {cant}" for maq, cant in conteo_destinos.items()])
+            st.markdown(f"**Distribución prevista por pestaña:** {resumen_texto}")
+
+            st.caption("Revisa a qué máquina irá cada artículo. Puedes cambiar cualquier 'Máquina Destino' o celda haciendo doble clic antes de darle OK a cargar.")
+
+            df_editado = st.data_editor(
+                df_actual,
+                use_container_width=True,
+                height=500,
+                num_rows="dynamic",
+                column_config={
+                    "Máquina Destino": st.column_config.SelectboxColumn(
+                        "Máquina / Pestaña Destino",
+                        options=list(maquinas.keys()),
+                        required=True
+                    ),
+                    "Link Imagen": st.column_config.LinkColumn("Link Referencia")
+                },
+                key="editor_lote_final"
+            )
+
+            st.divider()
+            if st.button("✅ OK - Confirmar y Cargar Todos los Artículos en Google Sheets", type="primary", use_container_width=True):
+                with st.spinner("Distribuyendo y guardando filas en cada pestaña de Google Sheets..."):
+                    ss = gc.open(NOMBRE_SHEET)
+                    agrupado = df_editado.groupby("Máquina Destino")
+                    total_guardados = 0
+
+                    for nombre_pestana, grupo in agrupado:
+                        ws = ss.worksheet(nombre_pestana)
+                        filas_a_insertar = []
+                        for _, r in grupo.iterrows():
+                            mov = MovimientoRepuesto(
+                                area_maquina=nombre_pestana,
+                                nro_documento=str(r["Nro. Documento"]),
+                                fecha_contabilizacion=str(r["Fecha"]),
+                                nro_articulo=str(r["Nro. Artículo"]),
+                                descripcion_articulo=str(r["Descripción"]),
+                                sinonimos=str(r["Sinónimos"]),
+                                cantidad=float(r["Cantidad"]),
+                                problema=str(r["Problema / Referencia"]),
+                                link_referencia=str(r["Link Imagen"])
+                            )
+                            filas_a_insertar.append(mov.to_sheet_row())
+
+                        if filas_a_insertar:
+                            ws.append_rows(filas_a_insertar, value_input_option="USER_ENTERED")
+                            total_guardados += len(filas_a_insertar)
+
+                    del st.session_state["df_lote_listo"]
+                    del st.session_state["archivo_lote_actual"]
+                    st.cache_data.clear()
+                    st.success(f"¡Carga completada! Se distribuyeron y guardaron **{total_guardados} artículos** en sus respectivas hojas.")
 
         except Exception as e:
-            st.error(f"Error al leer el archivo: {e}")
-
-    if "df_lote_listo" in st.session_state and not st.session_state["df_lote_listo"].empty:
-        st.divider()
-        st.markdown("### ✅ Revisa y ajusta la clasificación antes de guardar")
-        st.caption("Puedes hacer doble clic en cualquier celda (por ejemplo, cambiar la 'Pestaña Destino') antes de confirmar.")
-
-        df_editado = st.data_editor(
-            st.session_state["df_lote_listo"],
-            use_container_width=True,
-            num_rows="dynamic",
-            column_config={
-                "Pestaña Destino": st.column_config.SelectboxColumn(
-                    "Pestaña Destino (Máquina)",
-                    options=list(maquinas.keys()),
-                    required=True
-                ),
-                "Link Imagen": st.column_config.LinkColumn("Link Referencia")
-            },
-            key="editor_lote_final"
-        )
-
-        if st.button("💾 Distribuir y Guardar Todo en Google Sheets", type="primary"):
-            with st.spinner("Distribuyendo filas entre las pestañas de Google Sheets..."):
-                ss = gc.open(NOMBRE_SHEET)
-                agrupado = df_editado.groupby("Pestaña Destino")
-                total_guardados = 0
-
-                for nombre_pestana, grupo in agrupado:
-                    ws = ss.worksheet(nombre_pestana)
-                    filas_a_insertar = []
-                    for _, r in grupo.iterrows():
-                        mov = MovimientoRepuesto(
-                            area_maquina=nombre_pestana,
-                            nro_documento=str(r["Nro. Documento"]),
-                            fecha_contabilizacion=str(r["Fecha"]),
-                            nro_articulo=str(r["Nro. Artículo"]),
-                            descripcion_articulo=str(r["Descripción"]),
-                            sinonimos=str(r["Sinónimos"]),
-                            cantidad=float(r["Cantidad"]),
-                            problema=str(r["Problema / Referencia"]),
-                            link_referencia=str(r["Link Imagen"])
-                        )
-                        filas_a_insertar.append(mov.to_sheet_row())
-
-                    if filas_a_insertar:
-                        ws.append_rows(filas_a_insertar, value_input_option="USER_ENTERED")
-                        total_guardados += len(filas_a_insertar)
-
-                del st.session_state["df_lote_listo"]
-                st.cache_data.clear()
-                st.success(f"¡Listo! Se distribuyeron y guardaron **{total_guardados} pedidos** en sus respectivas pestañas.")
+            st.error(f"Error al procesar el archivo: {e}")
