@@ -332,26 +332,43 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     return defecto
 
 def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Normaliza columnas, fechas DD/MM/YYYY, posiciones y pre-asigna la máquina destino de todas las filas."""
+    """Normaliza columnas (sin confundir 'Descripción artículo/serv.' con 'Número de artículo'), fechas DD/MM/YYYY y posiciones."""
     mapa_cols = {}
     for col in df_crudo.columns:
         c_low = str(col).lower().strip()
-        if any(k in c_low for k in ["doc", "pedido", "orden", "vale"]):
+        # 1. Primero detectar Descripción (antes que Artículo, porque dice "Descripción artículo/serv.")
+        if any(k in c_low for k in ["desc", "nombre", "repuesto"]):
+            mapa_cols["descripcion"] = col
+        # 2. Luego detectar Número de artículo (excluyendo columnas que digan descripción)
+        elif any(k in c_low for k in ["art", "cod", "material", "sku", "item"]) and "desc" not in c_low:
+            mapa_cols["nro_articulo"] = col
+        elif any(k in c_low for k in ["doc", "pedido", "orden", "vale"]):
             mapa_cols["nro_documento"] = col
         elif any(k in c_low for k in ["fecha", "contab", "date"]):
             mapa_cols["fecha"] = col
         elif any(k in c_low for k in ["pos", "linea", "renglon"]):
             mapa_cols["posicion"] = col
-        elif any(k in c_low for k in ["art", "cod", "material", "sku", "item"]):
-            mapa_cols["nro_articulo"] = col
-        elif any(k in c_low for k in ["desc", "texto", "nombre", "repuesto", "serv"]):
-            mapa_cols["descripcion"] = col
         elif any(k in c_low for k in ["cant", "qty", "unid"]):
             mapa_cols["cantidad"] = col
         elif any(k in c_low for k in ["prob", "falla", "motivo", "obs", "nota", "comentario"]):
             mapa_cols["problema"] = col
         elif any(k in c_low for k in ["sinon", "alias"]):
             mapa_cols["sinonimos"] = col
+
+    # Respaldo por posición de columnas estándar de tu Excel (A=Doc, B=Fecha, C=Artículo, D=Descripción, E=Cantidad, F=Comentarios)
+    cols_lista = list(df_crudo.columns)
+    if "nro_documento" not in mapa_cols and len(cols_lista) > 0:
+        mapa_cols["nro_documento"] = cols_lista[0]
+    if "fecha" not in mapa_cols and len(cols_lista) > 1:
+        mapa_cols["fecha"] = cols_lista[1]
+    if "nro_articulo" not in mapa_cols and len(cols_lista) > 2:
+        mapa_cols["nro_articulo"] = cols_lista[2]
+    if "descripcion" not in mapa_cols and len(cols_lista) > 3:
+        mapa_cols["descripcion"] = cols_lista[3]
+    if "cantidad" not in mapa_cols and len(cols_lista) > 4:
+        mapa_cols["cantidad"] = cols_lista[4]
+    if "problema" not in mapa_cols and len(cols_lista) > 5:
+        mapa_cols["problema"] = cols_lista[5]
 
     registros_base = []
     contador_por_doc = {}
@@ -362,6 +379,8 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
 
         desc = "" if pd.isna(desc_raw) or str(desc_raw).strip().lower() in ("nan", "none") else str(desc_raw).strip()
         art = "" if pd.isna(art_raw) or str(art_raw).strip().lower() in ("nan", "none") else str(art_raw).strip()
+        if art.endswith(".0"):
+            art = art[:-2]
 
         if not desc and not art:
             continue
@@ -449,10 +468,14 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
 
     return df_resultado
 
+
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
     """Refina la máquina destino por posición (pp/sp/tp/destino), limpia el motivo y genera sinónimos con IA."""
     api_key = st.secrets.get("gemini_api_key", "")
-    if not api_key or df_base.empty:
+    if not api_key:
+        st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
+        return df_base
+    if df_base.empty:
         return df_base
 
     cliente_ia = genai.Client(api_key=api_key)
@@ -463,7 +486,8 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
     tamano_lote = 25
     total_lotes = (len(indices_todos) + tamano_lote - 1) // tamano_lote
 
-    barra = st.progress(0, text="Iniciando clasificación inteligente con IA...")
+    barra = st.progress(0, text="Iniciando clasificación inteligente y generación de sinónimos con IA...")
+    errores_lotes = []
 
     for num_lote, inicio in enumerate(range(0, len(indices_todos), tamano_lote), start=1):
         barra.progress(
@@ -490,14 +514,15 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
 
         Reglas para interpretar "comentario_pedido":
         1. Puede decir "destino: Pavan 1, servicio de mantenimiento..." o "destino: aislacion de cañeria de aire, planta 5.1" -> asigna la pestaña correspondiente a esa máquina/planta.
-        2. Puede usar prefijos por posición dentro del documento: "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):" que indican qué posición ("posicion_en_pedido") va a cada máquina.
+        2. Puede usar prefijos por posición dentro del documento: "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" que indican qué posición ("posicion_en_pedido") va a cada máquina.
            - Ejemplo: "pp(1):Para cambio correctivo de termocuplas averiadas uniloy 2, zeta. sp(2):Uso para limpieza de repuestos, solicitar la pistola de aire con pulverizador. planta titese" -> Posición 1 va a Uniloy 2 (o Zeta); Posición 2 va a Planta Titese (o "pedidos generales" si no existe esa pestaña).
         3. Si no existe una pestaña específica para la máquina o área mencionada, usa "pedidos generales" (si está en la lista).
 
-        Para cada ítem devuelve:
+        Para cada ítem devuelve obligatoriamente:
+        - "id": el mismo número id recibido.
         - "pestana": nombre EXACTO de la lista de pestañas.
         - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de otras posiciones).
-        - "sinonimos": 4 a 7 sinónimos técnicos o nombres de taller separados por comas.
+        - "sinonimos": 4 a 7 sinónimos técnicos o nombres de taller separados por comas basados en "descripcion" y "articulo".
 
         Ítems:
         {json.dumps(items_prompt, ensure_ascii=False)}
@@ -508,6 +533,8 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         ]
         """
 
+        exito_lote = False
+        ultimo_err = ""
         for modelo in modelos_respaldo:
             try:
                 resp = cliente_ia.models.generate_content(
@@ -515,7 +542,10 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
                     contents=[prompt],
                     config=types.GenerateContentConfig(response_mime_type="application/json")
                 )
-                sugerencias = json.loads(resp.text)
+                texto_resp = resp.text.strip()
+                if texto_resp.startswith("```"):
+                    texto_resp = texto_resp.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                sugerencias = json.loads(texto_resp)
                 for sug in sugerencias:
                     idx = sug.get("id")
                     if idx in df_resultado.index:
@@ -525,16 +555,25 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
                         prob_limpio = str(sug.get("problema_limpio", "")).strip()
                         if prob_limpio:
                             df_resultado.at[idx, "Problema / Referencia"] = prob_limpio
-                        if not df_resultado.at[idx, "Sinónimos"]:
-                            df_resultado.at[idx, "Sinónimos"] = sug.get("sinonimos", "")
+                        sin_gen = str(sug.get("sinonimos", "")).strip()
+                        if sin_gen and not df_resultado.at[idx, "Sinónimos"]:
+                            df_resultado.at[idx, "Sinónimos"] = sin_gen
+                exito_lote = True
                 break
             except Exception as e:
-                if "503" in str(e) or "429" in str(e):
-                    time.sleep(2.0)
+                ultimo_err = str(e)
+                if "503" in ultimo_err or "429" in ultimo_err:
+                    time.sleep(2.5)
                     continue
                 break
 
+        if not exito_lote:
+            errores_lotes.append(f"Lote {num_lote}: {ultimo_err}")
+
     barra.empty()
+    if errores_lotes:
+        st.warning(f"Algunos lotes tuvieron demoras de API ({len(errores_lotes)} de {total_lotes}). Puedes volver a presionar el botón de IA para completar los faltantes. Detalle: {errores_lotes[0]}")
+
     return df_resultado
 
 # --- INICIALIZACIÓN ---
