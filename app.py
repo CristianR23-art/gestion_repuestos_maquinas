@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -316,19 +317,66 @@ def generar_sinonimos_con_ia(nro_articulo: str, descripcion: str, problema: str 
 
     return respuesta.text.strip().rstrip(".")
 
+def _normalizar_token_maquina(texto: str) -> str:
+    """Normaliza espacios y guiones para comparar 'husky 4' con 'husky-4' o 'nissei 250-1' con 'nissei 250'."""
+    t = texto.lower().strip()
+    t = re.sub(r"[-_/]+", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    return t
+
 def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list) -> str:
-    """Detecta rápidamente a qué pestaña de máquina apunta el texto antes de llamar a la IA."""
+    """Detecta con precisión familia + número de máquina (ej. husky 4, nissei 250-1) antes de llamar a la IA."""
     defecto = "pedidos generales" if "pedidos generales" in lista_pestanas else lista_pestanas[0]
-    texto_buscar = f"{texto_comentario} {descripcion}".lower()
+    texto_raw = f"{texto_comentario} {descripcion}".lower()
+    texto_norm = _normalizar_token_maquina(texto_raw)
+
+    # Si menciona plurales genéricos ("huskys", "nisseis"), deja para que la IA evalúe el contexto completo
+    if re.search(r"\b(huskys|nisseis)\b", texto_norm):
+        return defecto
 
     pestanas_ordenadas = sorted(
         [p for p in lista_pestanas if p.lower() != "pedidos generales"],
-        key=len,
+        key=lambda x: len(_normalizar_token_maquina(x)),
         reverse=True
     )
+
+    coincidencias = []
     for pest in pestanas_ordenadas:
-        if pest.lower() in texto_buscar:
-            return pest
+        pest_norm = _normalizar_token_maquina(pest)
+        patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9])"
+        if re.search(patron, texto_norm):
+            coincidencias.append(pest)
+
+    if len(coincidencias) == 1:
+        return coincidencias[0]
+
+    # Coincidencia flexible para Nissei + número (ej. "nissei 250-1" o "nissei 702")
+    m_nissei = re.search(r"\bnissei\s*(\d+)(?:\s*(\d+))?", texto_norm)
+    if m_nissei:
+        num_principal = m_nissei.group(1)
+        num_sub = m_nissei.group(2)
+        candidatas_nissei = [p for p in pestanas_ordenadas if "nissei" in p.lower() and num_principal in p]
+        if num_sub:
+            exactas = [p for p in candidatas_nissei if num_sub in _normalizar_token_maquina(p).split()]
+            if len(exactas) == 1:
+                return exactas[0]
+        if len(candidatas_nissei) == 1:
+            return candidatas_nissei[0]
+
+    # Coincidencia flexible para Husky + número o letra (ej. "husky 4" o "husky xl")
+    m_husky = re.search(r"\bhusky\s*(\d+|[a-z]{1,3})\b", texto_norm)
+    if m_husky:
+        id_husky = m_husky.group(1)
+        candidatas_husky = [
+            p for p in pestanas_ordenadas
+            if "husky" in p.lower() and re.search(
+                r"(?<![a-z0-9])" + re.escape(id_husky) + r"(?![a-z0-9])",
+                _normalizar_token_maquina(p)
+            )
+        ]
+        if len(candidatas_husky) == 1:
+            return candidatas_husky[0]
+
     return defecto
 
 def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
@@ -336,10 +384,8 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
     mapa_cols = {}
     for col in df_crudo.columns:
         c_low = str(col).lower().strip()
-        # 1. Primero detectar Descripción (antes que Artículo, porque dice "Descripción artículo/serv.")
         if any(k in c_low for k in ["desc", "nombre", "repuesto"]):
             mapa_cols["descripcion"] = col
-        # 2. Luego detectar Número de artículo (excluyendo columnas que digan descripción)
         elif any(k in c_low for k in ["art", "cod", "material", "sku", "item"]) and "desc" not in c_low:
             mapa_cols["nro_articulo"] = col
         elif any(k in c_low for k in ["doc", "pedido", "orden", "vale"]):
@@ -355,7 +401,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
         elif any(k in c_low for k in ["sinon", "alias"]):
             mapa_cols["sinonimos"] = col
 
-    # Respaldo por posición de columnas estándar de tu Excel (A=Doc, B=Fecha, C=Artículo, D=Descripción, E=Cantidad, F=Comentarios)
+    # Respaldo por posición estándar (A=Doc, B=Fecha, C=Artículo, D=Descripción, E=Cantidad, F=Comentarios)
     cols_lista = list(df_crudo.columns)
     if "nro_documento" not in mapa_cols and len(cols_lista) > 0:
         mapa_cols["nro_documento"] = cols_lista[0]
@@ -390,7 +436,6 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
         if doc.endswith(".0"):
             doc = doc[:-2]
 
-        # Posición dentro del documento (1, 2, 3...)
         if "posicion" in mapa_cols and not pd.isna(row.get(mapa_cols["posicion"], None)):
             try:
                 pos_item = int(float(str(row[mapa_cols["posicion"]]).strip()))
@@ -401,7 +446,6 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
             contador_por_doc[doc] = contador_por_doc.get(doc, 0) + 1
             pos_item = contador_por_doc[doc]
 
-        # Normalizar fecha (soporta tanto 2026-10-20 00:00:00 como 20/10/2026)
         f_val = row.get(mapa_cols.get("fecha", ""), "")
         f_parsed = None
         if isinstance(f_val, (datetime, date, pd.Timestamp)) and not pd.isna(f_val):
@@ -422,7 +466,6 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
                     f_parsed = date.today()
         fecha_str = f_parsed.strftime("%d/%m/%Y")
 
-        # Normalizar cantidad
         cant_val = row.get(mapa_cols.get("cantidad", ""), 1.0)
         try:
             cant = 0.0 if pd.isna(cant_val) else float(str(cant_val).replace(",", "."))
@@ -468,9 +511,8 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
 
     return df_resultado
 
-
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Refina la máquina destino por posición (pp/sp/tp/destino), limpia el motivo y genera sinónimos con IA."""
+    """Refina la máquina destino (distinguiendo Husky/Nissei y sus números), limpia el motivo y genera sinónimos con IA."""
     api_key = st.secrets.get("gemini_api_key", "")
     if not api_key:
         st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
@@ -483,7 +525,7 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
 
     modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.0-flash"]
     indices_todos = list(df_resultado.index)
-    tamano_lote = 25
+    tamano_lote = 20
     total_lotes = (len(indices_todos) + tamano_lote - 1) // tamano_lote
 
     barra = st.progress(0, text="Iniciando clasificación inteligente y generación de sinónimos con IA...")
@@ -512,24 +554,26 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         Lista EXACTA de pestañas de máquinas/áreas disponibles en Google Sheets:
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
-        Reglas para interpretar "comentario_pedido":
-        1. Puede decir "destino: Pavan 1, servicio de mantenimiento..." o "destino: aislacion de cañeria de aire, planta 5.1" -> asigna la pestaña correspondiente a esa máquina/planta.
-        2. Puede usar prefijos por posición dentro del documento: "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" que indican qué posición ("posicion_en_pedido") va a cada máquina.
-           - Ejemplo: "pp(1):Para cambio correctivo de termocuplas averiadas uniloy 2, zeta. sp(2):Uso para limpieza de repuestos, solicitar la pistola de aire con pulverizador. planta titese" -> Posición 1 va a Uniloy 2 (o Zeta); Posición 2 va a Planta Titese (o "pedidos generales" si no existe esa pestaña).
-        3. Si no existe una pestaña específica para la máquina o área mencionada, usa "pedidos generales" (si está en la lista).
-
-        Para cada ítem devuelve obligatoriamente:
-        - "id": el mismo número id recibido.
-        - "pestana": nombre EXACTO de la lista de pestañas.
-        - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de otras posiciones).
-        - "sinonimos": 4 a 7 sinónimos técnicos o nombres de taller separados por comas basados en "descripcion" y "articulo".
+        REGLAS ESTRICTAS DE CLASIFICACIÓN:
+        1. Presta MÁXIMA ATENCIÓN al nombre de la máquina y su NÚMERO DE IDENTIFICACIÓN exacto, especialmente entre familias **HUSKY** y **NISSEI**:
+           - Si el texto dice "husky 4", elige la pestaña exacta de Husky 4 (nunca Husky 1 ni Nissei).
+           - Si el texto dice "nissei 250-1" o "nissei 702", elige la pestaña exacta de Nissei con ese número de identificación.
+           - Si el texto menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o "planta 3" si existe y corresponde a toda esa planta).
+        2. Interpreta los prefijos de posición dentro de "comentario_pedido":
+           - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
+           - Ejemplo: "pp(1-4): conexion de bomba sistema PCI planta 5.1. sp(5): Reposicion de acople vulcan para bombas de vacio en planta 3. tp(6): Reposición de stock para reserva ante eventual fall. husky 4, planta 3" -> Posiciones 1..4 van a la pestaña de sistema PCI / planta 5.1; Posición 5 va a bombas de vacio / planta 3; Posición 6 va a la pestaña exacta de Husky 4.
+        3. Para CADA ítem debes generar obligatoriamente:
+           - "id": el mismo entero recibido.
+           - "pestana": nombre EXACTO de la lista de pestañas proporcionada.
+           - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de las demás posiciones).
+           - "sinonimos": 4 a 7 sinónimos técnicos, nombres alternativos de taller o equivalentes industriales separados por comas basados en "descripcion". NUNCA lo dejes vacío.
 
         Ítems:
         {json.dumps(items_prompt, ensure_ascii=False)}
 
         Responde ÚNICAMENTE con un JSON válido (lista de objetos):
         [
-            {{"id": 0, "pestana": "nombre_exacto", "problema_limpio": "motivo limpio", "sinonimos": "sin1, sin2, sin3"}}
+            {{"id": 0, "pestana": "nombre_exacto", "problema_limpio": "motivo limpio", "sinonimos": "sin1, sin2, sin3, sin4"}}
         ]
         """
 
@@ -556,7 +600,7 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
                         if prob_limpio:
                             df_resultado.at[idx, "Problema / Referencia"] = prob_limpio
                         sin_gen = str(sug.get("sinonimos", "")).strip()
-                        if sin_gen and not df_resultado.at[idx, "Sinónimos"]:
+                        if sin_gen:
                             df_resultado.at[idx, "Sinónimos"] = sin_gen
                 exito_lote = True
                 break
@@ -572,7 +616,10 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
 
     barra.empty()
     if errores_lotes:
-        st.warning(f"Algunos lotes tuvieron demoras de API ({len(errores_lotes)} de {total_lotes}). Puedes volver a presionar el botón de IA para completar los faltantes. Detalle: {errores_lotes[0]}")
+        st.warning(
+            f"Algunos lotes tuvieron demoras de API ({len(errores_lotes)} de {total_lotes}). "
+            f"Puedes volver a presionar el botón de IA para completar los faltantes. Detalle: {errores_lotes[0]}"
+        )
 
     return df_resultado
 
@@ -585,7 +632,6 @@ CARPETA_DRIVE_ID = st.secrets.get("drive_folder_id", "")
 gc, drive_service = conectar_google()
 maquinas = cargar_datos(gc, NOMBRE_SHEET)
 
-# Calcular fechas mínima y máxima globales de toda la base de datos
 todas_las_fechas = [
     r.fecha_obj
     for m in maquinas.values()
@@ -623,7 +669,6 @@ with tab_buscar:
             placeholder="Ej: rodamiento 6205, fuga de aire en cilindro, sensor inductivo..."
         )
 
-    # Fila de filtro por rango de fechas (DD/MM/YYYY)
     col_fecha1, col_fecha2 = st.columns([1, 2])
     with col_fecha1:
         filtrar_fecha_busqueda = st.checkbox("📅 Filtrar búsqueda por fechas", value=False)
@@ -638,7 +683,6 @@ with tab_buscar:
             key="fecha_busqueda_principal"
         )
 
-    # Fila de Asistente IA
     col_ia1, col_ia2 = st.columns([1, 2])
     with col_ia1:
         usar_ia = st.toggle("🤖 Activar Asistente de IA", value=False)
@@ -649,7 +693,6 @@ with tab_buscar:
             disabled=not usar_ia
         )
 
-    # 1. Universo base por máquina
     universo_repuestos = []
     if seleccion == "TODAS LAS MÁQUINAS":
         for m in maquinas.values():
@@ -657,7 +700,6 @@ with tab_buscar:
     else:
         universo_repuestos = maquinas[seleccion].repuestos
 
-    # 2. Aplicar filtro de fechas al universo antes de buscar
     if filtrar_fecha_busqueda and isinstance(rango_busqueda, tuple) and len(rango_busqueda) == 2:
         f_inicio, f_fin = rango_busqueda
         universo_repuestos = [
@@ -665,7 +707,6 @@ with tab_buscar:
             if r.fecha_obj is not None and (f_inicio <= r.fecha_obj <= f_fin)
         ]
 
-    # 3. Buscar por IA o por similitud estándar sobre el universo ya filtrado
     resultados_totales = []
 
     if usar_ia and (texto_busqueda.strip() or foto_busqueda is not None):
@@ -964,24 +1005,32 @@ with tab_importar:
                 st.session_state["archivo_lote_actual"] = clave_archivo
                 st.session_state["df_lote_listo"] = df_preparado
                 st.session_state["ia_aplicada_lote"] = False
+                st.session_state["version_lote"] = st.session_state.get("version_lote", 0) + 1
+
+            if "version_lote" not in st.session_state:
+                st.session_state["version_lote"] = 0
 
             df_actual = st.session_state["df_lote_listo"]
 
             col_btn1, col_btn2 = st.columns([2, 2])
             with col_btn1:
-                if st.button("🤖 Analizar Posiciones (pp/sp/tp), Generar Sinónimos y Clasificar con IA", type="primary", use_container_width=True):
+                if st.button(
+                    "🤖 Analizar Posiciones (pp/sp/tp), Generar Sinónimos y Clasificar con IA",
+                    type="primary",
+                    use_container_width=True
+                ):
                     df_procesado = procesar_lote_pedidos_con_ia(df_actual, list(maquinas.keys()))
                     st.session_state["df_lote_listo"] = df_procesado
                     st.session_state["ia_aplicada_lote"] = True
+                    st.session_state["version_lote"] += 1
                     st.rerun()
 
             with col_btn2:
                 if st.session_state.get("ia_aplicada_lote"):
-                    st.success("✅ IA aplicada: destinos por posición y sinónimos generados.")
+                    st.success("✅ IA aplicada: destinos por posición, Husky/Nissei y sinónimos generados.")
                 else:
                     st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
-            # Resumen rápido de cuántos artículos van a cada máquina antes de darle OK
             st.markdown(f"### 📋 Lista Previa Completa ({len(df_actual)} artículos listos para distribuir)")
             conteo_destinos = df_actual["Máquina Destino"].value_counts()
             resumen_texto = " | ".join([f"**{maq}:** {cant}" for maq, cant in conteo_destinos.items()])
@@ -1002,7 +1051,7 @@ with tab_importar:
                     ),
                     "Link Imagen": st.column_config.LinkColumn("Link Referencia")
                 },
-                key="editor_lote_final"
+                key=f"editor_lote_final_{st.session_state['version_lote']}"
             )
 
             st.divider()
