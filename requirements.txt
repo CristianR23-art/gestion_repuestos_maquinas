@@ -5,3 +5,4 @@ google-api-python-client
 rapidfuzz
 google-genai
 pillow
+openpyxl
