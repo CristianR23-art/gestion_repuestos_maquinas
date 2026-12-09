@@ -1,31 +1,44 @@
-import streamlit as st
+import json
+import time
+from dataclasses import dataclass, field
+from datetime import date
+from typing import List
+from urllib.parse import quote_plus
+
 import gspread
+import pandas as pd
+import streamlit as st
+from google import genai
+from google.genai import types
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
-from google import genai
-from google.genai import types
-from dataclasses import dataclass, field
-from typing import List
-from urllib.parse import quote_plus
-from datetime import date
-from rapidfuzz import fuzz
 from PIL import Image
-import json
+from rapidfuzz import fuzz
 
-# --- CONFIGURACIÓN DE PÁGINA ---
-st.set_page_config(page_title="Gestión de Repuestos por Máquina", layout="wide")
+# --- CONFIGURACIÓN DE PÁGINA Y ESTILOS ---
+st.set_page_config(
+    page_title="Gestión de Repuestos por Máquina",
+    page_icon="⚙️",
+    layout="wide"
+)
 
-ENCABEZADOS_HOJA = [
-    "nro de documento",
-    "fecha de contabilizacion",
-    "nro de articulo",
-    "descripcion del articulo",
-    "sinonimos",
-    "cantidad",
-    "problema",
-    "link de imagen de referencia"
-]
+st.markdown("""
+    <style>
+    .stApp {
+        background-color: #FAF8F5;
+    }
+    div[data-testid="stExpander"], div[data-testid="stForm"], div[data-testid="stMetric"] {
+        background-color: #FFFFFF;
+        border: 1px solid #BAE6FD;
+        border-radius: 10px;
+        padding: 10px;
+    }
+    h1, h2, h3 {
+        color: #0F172A;
+    }
+    </style>
+""", unsafe_allow_html=True)
 
 # --- MODELO POO ---
 @dataclass
@@ -68,7 +81,7 @@ class AreaOMaquina:
         resultados = []
         q = consulta.lower().strip()
         for r in self.repuestos:
-            texto = f"{r.nro_articulo} {r.descripcion_articulo} {r.sinonimos} {r.problema} {r.link_referencia}".lower()
+            texto = f"{r.nro_articulo} {r.descripcion_articulo} {r.sinonimos} {r.problema}".lower()
             if q in texto or fuzz.partial_ratio(q, texto) >= umbral:
                 resultados.append(r)
         return resultados
@@ -87,51 +100,57 @@ def conectar_google():
     drive_service = build("drive", "v3", credentials=creds)
     return gc, drive_service
 
-def obtener_cliente_ia():
-    api_key = st.secrets.get("gemini_api_key", "")
-    if not api_key:
-        return None
-    return genai.Client(api_key=api_key)
-
 def subir_foto_a_drive(drive_service, archivo_subido, nombre_maquina: str, nro_articulo: str, folder_raiz_id: str) -> str:
-    query = f"name='{nombre_maquina}' and '{folder_raiz_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
+    query = (
+        f"name='{nombre_maquina}' and '{folder_raiz_id}' in parents "
+        "and mimeType='application/vnd.google-apps.folder' and trashed=false"
+    )
     res = drive_service.files().list(q=query, fields="files(id)").execute().get("files", [])
     if res:
         maquina_folder_id = res[0]["id"]
     else:
-        meta = {"name": nombre_maquina, "mimeType": "application/vnd.google-apps.folder", "parents": [folder_raiz_id]}
+        meta = {
+            "name": nombre_maquina,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [folder_raiz_id]
+        }
         maquina_folder_id = drive_service.files().create(body=meta, fields="id").execute()["id"]
 
-    archivo_subido.seek(0)
     nombre_archivo = f"{nro_articulo}_{archivo_subido.name}"
     file_metadata = {"name": nombre_archivo, "parents": [maquina_folder_id]}
     media = MediaIoBaseUpload(archivo_subido, mimetype=archivo_subido.type, resumable=True)
-    archivo_creado = drive_service.files().create(body=file_metadata, media_body=media, fields="id, webViewLink").execute()
+    archivo_creado = drive_service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields="id, webViewLink"
+    ).execute()
     return archivo_creado.get("webViewLink", "")
 
+# Cachea datos puros (dict/list) para evitar PicklingError al editar el código
 @st.cache_data(ttl=300)
-def cargar_datos(_gc, nombre_sheet: str) -> dict:
+def leer_hojas_crudas(_gc, nombre_sheet: str) -> dict:
     ss = _gc.open(nombre_sheet)
-    objetos_maquinas = {}
     hojas = ss.worksheets()
     if not hojas:
-        return objetos_maquinas
-
+        return {}
     rangos = [f"'{ws.title}'" for ws in hojas]
     respuesta_lote = ss.values_batch_get(rangos)
     value_ranges = respuesta_lote.get("valueRanges", [])
+    return {ws.title: vr.get("values", []) for ws, vr in zip(hojas, value_ranges)}
 
-    for ws, vr in zip(hojas, value_ranges):
-        filas = vr.get("values", [])
+def cargar_datos(_gc, nombre_sheet: str) -> dict:
+    datos_crudos = leer_hojas_crudas(_gc, nombre_sheet)
+    objetos_maquinas = {}
+    for titulo, filas in datos_crudos.items():
         lista_rep = []
-        for f in filas[1:]:
+        for f in filas[1:]:  # Salta fila 1 de encabezados
             if len(f) >= 4 and any(f):
                 try:
                     cant = float(str(f[5]).replace(",", ".")) if len(f) > 5 and str(f[5]).strip() else 0.0
                 except ValueError:
                     cant = 0.0
                 lista_rep.append(MovimientoRepuesto(
-                    area_maquina=ws.title,
+                    area_maquina=titulo,
                     nro_documento=f[0] if len(f) > 0 else "",
                     fecha_contabilizacion=f[1] if len(f) > 1 else "",
                     nro_articulo=f[2] if len(f) > 2 else "",
@@ -141,42 +160,28 @@ def cargar_datos(_gc, nombre_sheet: str) -> dict:
                     problema=f[6] if len(f) > 6 else "",
                     link_referencia=f[7] if len(f) > 7 else ""
                 ))
-        objetos_maquinas[ws.title] = AreaOMaquina(nombre=ws.title, repuestos=lista_rep)
+        objetos_maquinas[titulo] = AreaOMaquina(nombre=titulo, repuestos=lista_rep)
     return objetos_maquinas
 
-def crear_hoja_maquina(gc, nombre_sheet: str, nueva_maquina: str):
-    ss = gc.open(nombre_sheet)
-    ws = ss.add_worksheet(title=nueva_maquina.strip(), rows=200, cols=10)
-    ws.append_row(ENCABEZADOS_HOJA)
-    st.cache_data.clear()
+def analizar_busqueda_con_ia(consulta_texto: str, imagen_pil, catalogo_resumen: list) -> dict:
+    api_key = st.secrets.get("gemini_api_key", "")
+    if not api_key:
+        raise ValueError("Falta configurar 'gemini_api_key' en Streamlit Secrets.")
 
-def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_repuestos: List[MovimientoRepuesto]):
-    catalogo_resumido = [
-        {
-            "idx": i,
-            "maquina": r.area_maquina,
-            "codigo": r.nro_articulo,
-            "descripcion": r.descripcion_articulo,
-            "sinonimos": r.sinonimos,
-            "problema": r.problema
-        }
-        for i, r in enumerate(lista_repuestos)
-    ]
+    cliente_ia = genai.Client(api_key=api_key)
 
     prompt = f"""
-    Eres un asistente experto en mantenimiento industrial y gestión de repuestos.
-    Analiza la consulta del usuario y/o la imagen adjunta del repuesto físico.
-    1. Identifica técnicamente qué pieza o repuesto es (nombre técnico, sinónimos industriales, posibles códigos visibles).
-    2. Revisa el siguiente inventario de repuestos y devuelve los índices (`idx`) de los registros que coincidan o sean equivalentes/similares.
+    Eres un asistente técnico experto en mantenimiento industrial y repuestos de maquinaria.
+    Analiza la consulta del técnico y/o la imagen adjunta, y compárala con este catálogo de repuestos disponibles:
+    {json.dumps(catalogo_resumen[:250], ensure_ascii=False)}
 
     Consulta del usuario: "{consulta_texto}"
-    Inventario disponible (JSON):
-    {json.dumps(catalogo_resumido[:400], ensure_ascii=False)}
 
-    Responde ÚNICAMENTE con un JSON válido con esta estructura:
+    Responde ÚNICAMENTE en formato JSON válido con esta estructura exacta:
     {{
-        "diagnostico_pieza": "Breve descripción técnica de lo que buscas o se ve en la foto y palabras clave sugeridas",
-        "indices_coincidentes": [0, 5, 12]
+        "diagnostico": "Breve explicación técnica de qué pieza es o qué falla describe el usuario",
+        "palabras_clave": ["palabra1", "palabra2", "palabra3"],
+        "articulos_coincidentes": ["codigo_articulo_1", "codigo_articulo_2"]
     }}
     """
 
@@ -184,7 +189,6 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
     if imagen_pil is not None:
         contenido.append(imagen_pil)
 
-    import time
     modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.0-flash"]
     respuesta = None
     ultimo_error = None
@@ -200,7 +204,7 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
         except Exception as e:
             ultimo_error = e
             if "503" in str(e) or "429" in str(e):
-                time.sleep(1)
+                time.sleep(1.5)
                 continue
             raise e
 
@@ -209,130 +213,154 @@ def analizar_busqueda_con_ia(cliente_ia, consulta_texto: str, imagen_pil, lista_
 
     return json.loads(respuesta.text)
 
-    return json.loads(respuesta.text)
-
-# --- INTERFAZ PRINCIPAL ---
-st.title("Visualizador y Gestión de Repuestos por Máquina")
+# --- INICIALIZACIÓN ---
+st.title("⚙️ Visualizador y Gestión de Repuestos por Máquina")
 
 NOMBRE_SHEET = "MAQUINAS"
 CARPETA_DRIVE_ID = st.secrets.get("drive_folder_id", "")
 
 gc, drive_service = conectar_google()
 maquinas = cargar_datos(gc, NOMBRE_SHEET)
-cliente_ia = obtener_cliente_ia()
 
-# 1. FLUJO SUPERIOR DEL DIAGRAMA: ¿EXISTE LA MÁQUINA EN LA LISTA DE MÁQUINAS?
-st.subheader("1. Selección o Registro de Máquina / Área")
-col_sel, col_crear = st.columns([2, 1])
+# Botón rápido en barra lateral para refrescar datos sin esperar 5 min
+with st.sidebar:
+    st.header("Control de Datos")
+    if st.button("🔄 Sincronizar con Google Sheets", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("Los datos se actualizan automáticamente cada 5 minutos o al presionar este botón.")
 
-with col_sel:
-    opciones_maquinas = ["TODAS LAS MÁQUINAS"] + list(maquinas.keys()) + ["➕ NO EXISTE LA MÁQUINA (Crear hoja nueva)"]
-    seleccion_maq = st.selectbox("¿Existe la máquina en la lista?", opciones_maquinas)
+tab_buscar, tab_nuevo, tab_estadisticas = st.tabs([
+    "🔍 Buscar Repuestos",
+    "➕ Cargar Nuevo Repuesto / Falla",
+    "📊 Estadísticas y Uso"
+])
 
-if seleccion_maq == "➕ NO EXISTE LA MÁQUINA (Crear hoja nueva)":
-    with st.container(border=True):
-        st.markdown("### Crear nueva hoja de máquina en Excel (`MAQUINAS`)")
-        nuevo_nombre_maq = st.text_input("Nombre de la nueva máquina o área (ej. INYECTORA 7, EXTRUSORA 2):")
-        if st.button("Crear Hoja en Google Sheets", type="primary"):
-            if not nuevo_nombre_maq.strip():
-                st.error("Ingresa un nombre válido para la máquina.")
-            elif nuevo_nombre_maq.strip() in maquinas:
-                st.warning("Esa máquina ya existe en el libro.")
-            else:
-                with st.spinner("Creando pestaña y encabezados en Google Sheets..."):
-                    crear_hoja_maquina(gc, NOMBRE_SHEET, nuevo_nombre_maq)
-                st.success(f"Hoja '{nuevo_nombre_maq.strip()}' creada correctamente.")
-                st.rerun()
-    st.stop()
-
-# Definición del universo de búsqueda según máquina elegida
-if seleccion_maq == "TODAS LAS MÁQUINAS":
-    repuestos_base = [r for m in maquinas.values() for r in m.repuestos]
-else:
-    repuestos_base = maquinas[seleccion_maq].repuestos
-
-st.divider()
-
-# 2. FLUJO DE REVISIÓN, BÚSQUEDA POR SIMILITUD / IA Y CARGA DE NUEVO REPUESTO
-tab_buscar, tab_nuevo = st.tabs(["🔍 Revisar y Buscar Repuestos (Similitud / IA)", "➕ Cargar Repuesto Nuevo"])
-
+# ==============================================================================
+# PESTAÑA 1: BUSCADOR (ESTÁNDAR + ASISTENTE IA POR TEXTO O FOTO)
+# ==============================================================================
 with tab_buscar:
-    c_busq1, c_busq2 = st.columns([2, 1])
-    with c_busq1:
+    col1, col2 = st.columns([1, 2])
+    with col1:
+        opciones = ["TODAS LAS MÁQUINAS"] + list(maquinas.keys())
+        seleccion = st.selectbox("Seleccionar Máquina / Área:", opciones)
+    with col2:
         texto_busqueda = st.text_input(
-            "Buscar por Nro. de artículo, descripción, sinónimos, problema o link:",
-            placeholder="Ej. rodamiento 6205, fuga de aceite, contactor 24V..."
+            "Buscar por código, descripción, sinónimo o síntoma de falla:",
+            placeholder="Ej: rodamiento 6205, fuga de aire en cilindro, sensor inductivo..."
         )
-    with c_busq2:
+
+    col_ia1, col_ia2 = st.columns([1, 2])
+    with col_ia1:
+        usar_ia = st.toggle("🤖 Activar Asistente de IA", value=False)
+    with col_ia2:
         foto_busqueda = st.file_uploader(
             "Buscar por foto del repuesto (IA):",
             type=["jpg", "jpeg", "png"],
-            key="foto_busq"
+            disabled=not usar_ia
         )
 
-    usar_ia = st.toggle(
-        "Activar Asistente de IA para mejorar búsqueda (semántica y por foto)",
-        value=bool(foto_busqueda),
-        disabled=(cliente_ia is None)
-    )
-    if cliente_ia is None:
-        st.caption("ℹ️ Para activar el Asistente de IA y búsqueda por foto, agrega `gemini_api_key` en Secrets de Streamlit.")
-
-    resultados_finales = []
-
-    if usar_ia and cliente_ia and (texto_busqueda.strip() or foto_busqueda is not None):
-        with st.spinner("Asistente de IA analizando repuesto y buscando coincidencias..."):
-            img_pil = Image.open(foto_busqueda) if foto_busqueda else None
-            if img_pil:
-                st.image(img_pil, caption="Foto analizada", width=180)
-            try:
-                analisis = analizar_busqueda_con_ia(cliente_ia, texto_busqueda, img_pil, repuestos_base)
-                st.info(f"**Asistente IA:** {analisis.get('diagnostico_pieza', '')}")
-                indices = analisis.get("indices_coincidentes", [])
-                resultados_finales = [repuestos_base[i] for i in indices if 0 <= i < len(repuestos_base)]
-            except Exception as e:
-                st.warning(f"No se pudo completar el análisis con IA ({e}). Mostrando búsqueda por similitud estándar.")
-                resultados_finales = AreaOMaquina("Temp", repuestos_base).buscar(texto_busqueda)
+    # Preparar universo de búsqueda según máquina elegida
+    universo_repuestos = []
+    if seleccion == "TODAS LAS MÁQUINAS":
+        for m in maquinas.values():
+            universo_repuestos.extend(m.repuestos)
     else:
-        resultados_finales = AreaOMaquina("Temp", repuestos_base).buscar(texto_busqueda)
+        universo_repuestos = maquinas[seleccion].repuestos
 
-    st.write(f"**{len(resultados_finales)}** repuestos encontrados en **{seleccion_maq}**")
+    resultados_totales = []
 
-    if resultados_finales:
+    if usar_ia and (texto_busqueda.strip() or foto_busqueda is not None):
+        img_pil = None
+        if foto_busqueda is not None:
+            img_pil = Image.open(foto_busqueda)
+            img_pil.thumbnail((1024, 1024))  # Evita que fotos pesadas cuelguen la subida
+            st.image(img_pil, caption="Imagen cargada para análisis", width=180)
+
+        catalogo_ia = [
+            {
+                "codigo": r.nro_articulo,
+                "descripcion": r.descripcion_articulo,
+                "sinonimos": r.sinonimos,
+                "maquina": r.area_maquina
+            }
+            for r in universo_repuestos
+        ]
+
+        try:
+            with st.spinner("Analizando repuesto con IA..."):
+                analisis = analizar_busqueda_con_ia(texto_busqueda, img_pil, catalogo_ia)
+
+            st.info(f"**Diagnóstico IA:** {analisis.get('diagnostico', '')}")
+            codigos_ia = {str(c).strip().lower() for c in analisis.get("articulos_coincidentes", [])}
+            palabras_ia = [str(p).strip().lower() for p in analisis.get("palabras_clave", [])]
+
+            vistos = set()
+            for r in universo_repuestos:
+                id_fila = (r.area_maquina, r.nro_documento, r.nro_articulo, r.fecha_contabilizacion)
+                if r.nro_articulo.strip().lower() in codigos_ia and id_fila not in vistos:
+                    resultados_totales.append(r)
+                    vistos.add(id_fila)
+
+            if not resultados_totales and palabras_ia:
+                for kw in palabras_ia:
+                    for r in universo_repuestos:
+                        id_fila = (r.area_maquina, r.nro_documento, r.nro_articulo, r.fecha_contabilizacion)
+                        texto_r = f"{r.nro_articulo} {r.descripcion_articulo} {r.sinonimos} {r.problema}".lower()
+                        if (kw in texto_r or fuzz.partial_ratio(kw, texto_r) >= 70) and id_fila not in vistos:
+                            resultados_totales.append(r)
+                            vistos.add(id_fila)
+
+        except Exception as e:
+            st.warning(f"No se pudo completar el análisis con IA ({e}). Mostrando búsqueda por similitud estándar.")
+            if seleccion == "TODAS LAS MÁQUINAS":
+                for m in maquinas.values():
+                    resultados_totales.extend(m.buscar(texto_busqueda))
+            else:
+                resultados_totales = maquinas[seleccion].buscar(texto_busqueda)
+    else:
+        if seleccion == "TODAS LAS MÁQUINAS":
+            for m in maquinas.values():
+                resultados_totales.extend(m.buscar(texto_busqueda))
+        else:
+            resultados_totales = maquinas[seleccion].buscar(texto_busqueda)
+
+    st.write(f"**{len(resultados_totales)}** registros encontrados")
+    if resultados_totales:
         datos_tabla = [
             {
                 "Máquina/Área": r.area_maquina,
-                "Nro. Documento": r.nro_documento,
-                "Fecha Contab.": r.fecha_contabilizacion,
-                "Nro. Artículo": r.nro_articulo,
+                "Doc.": r.nro_documento,
+                "Fecha": r.fecha_contabilizacion,
+                "Artículo": r.nro_articulo,
                 "Descripción": r.descripcion_articulo,
                 "Sinónimos": r.sinonimos,
-                "Cantidad": r.cantidad,
+                "Cant.": r.cantidad,
                 "Problema": r.problema,
-                "Link Ref.": r.link_referencia
+                "Referencia": r.link_referencia
             }
-            for r in resultados_finales
+            for r in resultados_totales
         ]
         st.dataframe(
             datos_tabla,
             use_container_width=True,
-            column_config={"Link Ref.": st.column_config.LinkColumn("Ver Imagen / Ref.")}
+            column_config={"Referencia": st.column_config.LinkColumn("Ver Imagen / Ref.")}
         )
-    else:
-        # FLUJO DEL DIAGRAMA: ¿No hay repuesto? -> Cargar los datos para repuesto nuevo
-        st.warning("No se encontró el repuesto en la hoja seleccionada.")
-        st.info("👉 Cambia a la pestaña **'➕ Cargar Repuesto Nuevo'** arriba para registrar este repuesto en la máquina.")
 
+# ==============================================================================
+# PESTAÑA 2: CARGAR NUEVO REPUESTO / MOVIMIENTO
+# ==============================================================================
 with tab_nuevo:
-    st.subheader("Cargar datos para repuesto nuevo")
-    lista_hojas = list(maquinas.keys())
-    idx_defecto = lista_hojas.index(seleccion_maq) if seleccion_maq in lista_hojas else 0
-
+    st.subheader("Registrar repuesto nuevo o movimiento")
     with st.form("form_repuesto", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
-        maq_destino = c1.selectbox("Máquina a la que pertenece *:", lista_hojas, index=idx_defecto)
-        nro_doc = c2.text_input("Número de documento:")
-        fecha_cont = c3.date_input("Fecha de contabilización:", value=date.today())
+        maq_destino = c1.selectbox("Máquina o Área destino:", list(maquinas.keys()))
+        nro_doc = c2.text_input("Nro. de documento:")
+        fecha_cont = c3.date_input(
+            "Fecha de contabilización:",
+            value=date.today(),
+            format="DD/MM/YYYY"
+        )
 
         c4, c5, c6 = st.columns([1, 2, 1])
         nro_art = c4.text_input("Nro. de artículo *:")
@@ -341,29 +369,34 @@ with tab_nuevo:
 
         sinonimos_art = st.text_input("Sinónimos de descripción (separados por coma):")
         problema_art = st.text_area("Problema / Motivo del cambio:")
-        link_manual = st.text_input("Link de imagen de referencia (opcional, se genera automático si se deja vacío):")
-        foto_subida = st.file_uploader("O subir foto real del repuesto a Google Drive:", type=["jpg", "jpeg", "png"])
+        foto_subida = st.file_uploader("Subir foto real del repuesto (opcional):", type=["jpg", "jpeg", "png"])
 
-        enviado = st.form_submit_button("Guardar repuesto en la hoja", type="primary")
+        enviado = st.form_submit_button("Guardar en Google Sheets")
 
         if enviado:
-            if not nro_art.strip() or not desc_art.strip():
-                st.error("El Nro. de artículo y la Descripción del artículo son obligatorios.")
+            if not nro_art or not desc_art:
+                st.error("El número de artículo y la descripción son obligatorios.")
             else:
-                link_final = link_manual.strip()
+                link_final = ""
                 if foto_subida and CARPETA_DRIVE_ID:
-                    with st.spinner("Subiendo foto a Google Drive..."):
-                        link_final = subir_foto_a_drive(drive_service, foto_subida, maq_destino, nro_art, CARPETA_DRIVE_ID)
+                    with st.spinner("Creando carpeta y subiendo foto a Drive..."):
+                        link_final = subir_foto_a_drive(
+                            drive_service,
+                            foto_subida,
+                            maq_destino,
+                            nro_art,
+                            CARPETA_DRIVE_ID
+                        )
 
                 nuevo_obj = MovimientoRepuesto(
                     area_maquina=maq_destino,
-                    nro_documento=nro_doc.strip(),
+                    nro_documento=nro_doc,
                     fecha_contabilizacion=fecha_cont.strftime("%d/%m/%Y"),
-                    nro_articulo=nro_art.strip(),
-                    descripcion_articulo=desc_art.strip(),
-                    sinonimos=sinonimos_art.strip(),
+                    nro_articulo=nro_art,
+                    descripcion_articulo=desc_art,
+                    sinonimos=sinonimos_art,
                     cantidad=cant_art,
-                    problema=problema_art.strip(),
+                    problema=problema_art,
                     link_referencia=link_final
                 )
 
@@ -371,5 +404,109 @@ with tab_nuevo:
                 ws = ss.worksheet(maq_destino)
                 ws.append_row(nuevo_obj.to_sheet_row())
                 st.cache_data.clear()
-                st.success(f"Repuesto '{nro_art}' guardado en '{maq_destino}'.")
-                st.rerun()
+                st.success(f"Repuesto '{nro_art}' guardado en '{maq_destino}' correctamente.")
+
+# ==============================================================================
+# PESTAÑA 3: ESTADÍSTICAS DE USO Y FRECUENCIA CON FILTRO DE FECHAS (DD/MM/YYYY)
+# ==============================================================================
+with tab_estadisticas:
+    st.subheader("📊 Análisis de Uso y Frecuencia de Insumos")
+
+    todos_los_movimientos = []
+    for nombre_maq, obj_maq in maquinas.items():
+        for rep in obj_maq.repuestos:
+            todos_los_movimientos.append({
+                "Máquina": nombre_maq,
+                "Fecha_Texto": str(rep.fecha_contabilizacion).strip().replace("-", "/"),
+                "Artículo": f"{rep.nro_articulo} - {rep.descripcion_articulo}",
+                "Cantidad": rep.cantidad
+            })
+
+    if todos_los_movimientos:
+        df_uso = pd.DataFrame(todos_los_movimientos)
+
+        # Lectura estricta en formato día/mes/año (ej: 26/11/2026)
+        df_uso["Fecha"] = pd.to_datetime(
+            df_uso["Fecha_Texto"],
+            format="%d/%m/%Y",
+            errors="coerce"
+        )
+
+        fechas_validas = df_uso["Fecha"].dropna()
+
+        col_f1, col_f2, col_f3 = st.columns([1.2, 1.3, 1.5])
+        with col_f1:
+            activar_filtro_fecha = st.checkbox("Filtrar por rango de fechas", value=False)
+
+        if not fechas_validas.empty:
+            fecha_min = fechas_validas.min().date()
+            fecha_max = fechas_validas.max().date()
+        else:
+            fecha_min = date.today()
+            fecha_max = date.today()
+
+        with col_f2:
+            rango_fechas = st.date_input(
+                "Seleccione Desde - Hasta:",
+                value=(fecha_min, fecha_max),
+                min_value=fecha_min,
+                max_value=fecha_max,
+                format="DD/MM/YYYY",
+                disabled=not activar_filtro_fecha
+            )
+
+        with col_f3:
+            lista_maquinas = ["Todas las máquinas"] + sorted(df_uso["Máquina"].unique().tolist())
+            maq_seleccionada = st.selectbox("Filtrar estadísticas por máquina:", lista_maquinas)
+
+        df_filtrado = df_uso.copy()
+
+        if maq_seleccionada != "Todas las máquinas":
+            df_filtrado = df_filtrado[df_filtrado["Máquina"] == maq_seleccionada]
+
+        if activar_filtro_fecha and isinstance(rango_fechas, tuple) and len(rango_fechas) == 2:
+            inicio, fin = rango_fechas
+            df_filtrado = df_filtrado[
+                (df_filtrado["Fecha"].dt.date >= inicio) &
+                (df_filtrado["Fecha"].dt.date <= fin)
+            ]
+
+        if not df_filtrado.empty:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total de pedidos / registros", len(df_filtrado))
+            m2.metric("Unidades totales consumidas", f"{df_filtrado['Cantidad'].sum():,.1f}")
+            m3.metric("Artículos distintos", df_filtrado["Artículo"].nunique())
+
+            st.divider()
+
+            resumen_insumos = (
+                df_filtrado.groupby("Artículo", as_index=False)
+                .agg(
+                    Cantidad_Total=("Cantidad", "sum"),
+                    Frecuencia_Pedidos=("Artículo", "count")
+                )
+            )
+
+            col_graf1, col_graf2 = st.columns(2)
+
+            with col_graf1:
+                st.markdown("##### 📦 Top 10: Mayor Cantidad Consumida")
+                top_cantidad = (
+                    resumen_insumos.sort_values("Cantidad_Total", ascending=False)
+                    .head(10)
+                    .set_index("Artículo")[["Cantidad_Total"]]
+                )
+                st.bar_chart(top_cantidad, color="#0284C7")
+
+            with col_graf2:
+                st.markdown("##### 🔄 Top 10: Mayor Frecuencia de Pedido")
+                top_frecuencia = (
+                    resumen_insumos.sort_values("Frecuencia_Pedidos", ascending=False)
+                    .head(10)
+                    .set_index("Artículo")[["Frecuencia_Pedidos"]]
+                )
+                st.bar_chart(top_frecuencia, color="#38BDF8")
+        else:
+            st.warning("No se encontraron movimientos de repuestos en el rango de fechas seleccionado.")
+    else:
+        st.info("Aún no hay movimientos registrados para generar las gráficas.")
