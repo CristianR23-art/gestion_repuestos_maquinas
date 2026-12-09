@@ -1,8 +1,8 @@
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import date
-from typing import List
+from datetime import date, datetime
+from typing import List, Optional
 from urllib.parse import quote_plus
 
 import gspread
@@ -16,7 +16,7 @@ from googleapiclient.http import MediaIoBaseUpload
 from PIL import Image
 from rapidfuzz import fuzz
 
-# --- CONFIGURACIÓN DE PÁGINA Y ESTILOS ---
+# --- CONFIGURACIÓN DE PÁGINA Y ESTILOS CÁLIDOS CON CELESTE ---
 st.set_page_config(
     page_title="Gestión de Repuestos por Máquina",
     page_icon="⚙️",
@@ -25,20 +25,73 @@ st.set_page_config(
 
 st.markdown("""
     <style>
-    .stApp {
-        background-color: #FAF8F5;
+    /* Fondo principal cálido marfil y textos oscuros legibles */
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+        background-color: #FAF8F5 !important;
+        color: #1E293B !important;
     }
+    [data-testid="stSidebar"] {
+        background-color: #E0F2FE !important;
+        border-right: 1px solid #BAE6FD;
+    }
+    h1, h2, h3, h4, p, label, span, .stMarkdown {
+        color: #1E293B !important;
+    }
+    /* Tarjetas, formularios y métricas */
     div[data-testid="stExpander"], div[data-testid="stForm"], div[data-testid="stMetric"] {
-        background-color: #FFFFFF;
-        border: 1px solid #BAE6FD;
+        background-color: #FFFFFF !important;
+        border: 1px solid #BAE6FD !important;
         border-radius: 10px;
-        padding: 10px;
+        padding: 12px;
     }
-    h1, h2, h3 {
-        color: #0F172A;
+    /* Inputs, selectores y buscadores en claro con borde celeste */
+    div[data-baseweb="select"] > div,
+    div[data-baseweb="input"] > div,
+    textarea {
+        background-color: #FFFFFF !important;
+        color: #0F172A !important;
+        border: 1px solid #7DD3FC !important;
+        border-radius: 8px !important;
+    }
+    /* Cargador de archivos */
+    section[data-testid="stFileUploaderDropzone"] {
+        background-color: #F0F9FF !important;
+        border: 1px dashed #0284C7 !important;
+        color: #0F172A !important;
+    }
+    /* Botones principales en celeste */
+    .stButton > button, button[kind="primaryFormSubmit"] {
+        background-color: #0284C7 !important;
+        color: #FFFFFF !important;
+        border: none !important;
+        border-radius: 8px !important;
+    }
+    .stButton > button:hover, button[kind="primaryFormSubmit"]:hover {
+        background-color: #0369A1 !important;
+    }
+    .stButton > button p, button[kind="primaryFormSubmit"] p {
+        color: #FFFFFF !important;
+    }
+    /* Pestaña activa */
+    button[data-baseweb="tab"][aria-selected="true"] {
+        border-bottom-color: #0284C7 !important;
+        color: #0284C7 !important;
     }
     </style>
 """, unsafe_allow_html=True)
+
+# --- FUNCIONES AUXILIARES DE FECHA (DD/MM/YYYY) ---
+def parsear_fecha_ddmmyyyy(texto_fecha: str) -> Optional[date]:
+    """Convierte fechas en formato D/M/YYYY o DD/MM/YYYY (ej. 20/1/2020 o 26/11/2026) a date."""
+    if not texto_fecha:
+        return None
+    limpio = str(texto_fecha).strip().replace("-", "/")
+    for fmt in ("%d/%m/%Y", "%d/%m/%y"):
+        try:
+            return datetime.strptime(limpio, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 # --- MODELO POO ---
 @dataclass
@@ -52,8 +105,11 @@ class MovimientoRepuesto:
     cantidad: float = 0.0
     problema: str = ""
     link_referencia: str = ""
+    fecha_obj: Optional[date] = field(default=None, repr=False)
 
     def __post_init__(self):
+        if self.fecha_obj is None:
+            self.fecha_obj = parsear_fecha_ddmmyyyy(self.fecha_contabilizacion)
         if not self.link_referencia and self.descripcion_articulo:
             query = quote_plus(f"{self.nro_articulo} {self.descripcion_articulo}".strip())
             self.link_referencia = f"https://www.google.com/search?tbm=isch&q={query}"
@@ -126,7 +182,6 @@ def subir_foto_a_drive(drive_service, archivo_subido, nombre_maquina: str, nro_a
     ).execute()
     return archivo_creado.get("webViewLink", "")
 
-# Cachea datos puros (dict/list) para evitar PicklingError al editar el código
 @st.cache_data(ttl=300)
 def leer_hojas_crudas(_gc, nombre_sheet: str) -> dict:
     ss = _gc.open(nombre_sheet)
@@ -143,7 +198,7 @@ def cargar_datos(_gc, nombre_sheet: str) -> dict:
     objetos_maquinas = {}
     for titulo, filas in datos_crudos.items():
         lista_rep = []
-        for f in filas[1:]:  # Salta fila 1 de encabezados
+        for f in filas[1:]:
             if len(f) >= 4 and any(f):
                 try:
                     cant = float(str(f[5]).replace(",", ".")) if len(f) > 5 and str(f[5]).strip() else 0.0
@@ -222,7 +277,16 @@ CARPETA_DRIVE_ID = st.secrets.get("drive_folder_id", "")
 gc, drive_service = conectar_google()
 maquinas = cargar_datos(gc, NOMBRE_SHEET)
 
-# Botón rápido en barra lateral para refrescar datos sin esperar 5 min
+# Calcular fechas mínima y máxima globales de toda la base de datos
+todas_las_fechas = [
+    r.fecha_obj
+    for m in maquinas.values()
+    for r in m.repuestos
+    if r.fecha_obj is not None
+]
+fecha_min_global = min(todas_las_fechas) if todas_las_fechas else date.today()
+fecha_max_global = max(todas_las_fechas) if todas_las_fechas else date.today()
+
 with st.sidebar:
     st.header("Control de Datos")
     if st.button("🔄 Sincronizar con Google Sheets", use_container_width=True):
@@ -237,7 +301,7 @@ tab_buscar, tab_nuevo, tab_estadisticas = st.tabs([
 ])
 
 # ==============================================================================
-# PESTAÑA 1: BUSCADOR (ESTÁNDAR + ASISTENTE IA POR TEXTO O FOTO)
+# PESTAÑA 1: BUSCADOR CON FILTRO DE FECHAS (DD/MM/YYYY) + IA
 # ==============================================================================
 with tab_buscar:
     col1, col2 = st.columns([1, 2])
@@ -250,6 +314,22 @@ with tab_buscar:
             placeholder="Ej: rodamiento 6205, fuga de aire en cilindro, sensor inductivo..."
         )
 
+    # Fila de filtro por rango de fechas (DD/MM/YYYY)
+    col_fecha1, col_fecha2 = st.columns([1, 2])
+    with col_fecha1:
+        filtrar_fecha_busqueda = st.checkbox("📅 Filtrar búsqueda por fechas", value=False)
+    with col_fecha2:
+        rango_busqueda = st.date_input(
+            "Rango de fechas (Desde - Hasta):",
+            value=(fecha_min_global, fecha_max_global),
+            min_value=fecha_min_global,
+            max_value=fecha_max_global,
+            format="DD/MM/YYYY",
+            disabled=not filtrar_fecha_busqueda,
+            key="fecha_busqueda_principal"
+        )
+
+    # Fila de Asistente IA
     col_ia1, col_ia2 = st.columns([1, 2])
     with col_ia1:
         usar_ia = st.toggle("🤖 Activar Asistente de IA", value=False)
@@ -260,7 +340,7 @@ with tab_buscar:
             disabled=not usar_ia
         )
 
-    # Preparar universo de búsqueda según máquina elegida
+    # 1. Universo base por máquina
     universo_repuestos = []
     if seleccion == "TODAS LAS MÁQUINAS":
         for m in maquinas.values():
@@ -268,13 +348,22 @@ with tab_buscar:
     else:
         universo_repuestos = maquinas[seleccion].repuestos
 
+    # 2. Aplicar filtro de fechas al universo antes de buscar
+    if filtrar_fecha_busqueda and isinstance(rango_busqueda, tuple) and len(rango_busqueda) == 2:
+        f_inicio, f_fin = rango_busqueda
+        universo_repuestos = [
+            r for r in universo_repuestos
+            if r.fecha_obj is not None and (f_inicio <= r.fecha_obj <= f_fin)
+        ]
+
+    # 3. Buscar por IA o por similitud estándar sobre el universo ya filtrado
     resultados_totales = []
 
     if usar_ia and (texto_busqueda.strip() or foto_busqueda is not None):
         img_pil = None
         if foto_busqueda is not None:
             img_pil = Image.open(foto_busqueda)
-            img_pil.thumbnail((1024, 1024))  # Evita que fotos pesadas cuelguen la subida
+            img_pil.thumbnail((1024, 1024))
             st.image(img_pil, caption="Imagen cargada para análisis", width=180)
 
         catalogo_ia = [
@@ -313,17 +402,11 @@ with tab_buscar:
 
         except Exception as e:
             st.warning(f"No se pudo completar el análisis con IA ({e}). Mostrando búsqueda por similitud estándar.")
-            if seleccion == "TODAS LAS MÁQUINAS":
-                for m in maquinas.values():
-                    resultados_totales.extend(m.buscar(texto_busqueda))
-            else:
-                resultados_totales = maquinas[seleccion].buscar(texto_busqueda)
+            maq_temp = AreaOMaquina(nombre="Filtro", repuestos=universo_repuestos)
+            resultados_totales = maq_temp.buscar(texto_busqueda)
     else:
-        if seleccion == "TODAS LAS MÁQUINAS":
-            for m in maquinas.values():
-                resultados_totales.extend(m.buscar(texto_busqueda))
-        else:
-            resultados_totales = maquinas[seleccion].buscar(texto_busqueda)
+        maq_temp = AreaOMaquina(nombre="Filtro", repuestos=universo_repuestos)
+        resultados_totales = maq_temp.buscar(texto_busqueda)
 
     st.write(f"**{len(resultados_totales)}** registros encontrados")
     if resultados_totales:
@@ -417,7 +500,7 @@ with tab_estadisticas:
         for rep in obj_maq.repuestos:
             todos_los_movimientos.append({
                 "Máquina": nombre_maq,
-                "Fecha_Texto": str(rep.fecha_contabilizacion).strip().replace("-", "/"),
+                "Fecha": rep.fecha_obj,
                 "Artículo": f"{rep.nro_articulo} - {rep.descripcion_articulo}",
                 "Cantidad": rep.cantidad
             })
@@ -425,34 +508,19 @@ with tab_estadisticas:
     if todos_los_movimientos:
         df_uso = pd.DataFrame(todos_los_movimientos)
 
-        # Lectura estricta en formato día/mes/año (ej: 26/11/2026)
-        df_uso["Fecha"] = pd.to_datetime(
-            df_uso["Fecha_Texto"],
-            format="%d/%m/%Y",
-            errors="coerce"
-        )
-
-        fechas_validas = df_uso["Fecha"].dropna()
-
         col_f1, col_f2, col_f3 = st.columns([1.2, 1.3, 1.5])
         with col_f1:
-            activar_filtro_fecha = st.checkbox("Filtrar por rango de fechas", value=False)
-
-        if not fechas_validas.empty:
-            fecha_min = fechas_validas.min().date()
-            fecha_max = fechas_validas.max().date()
-        else:
-            fecha_min = date.today()
-            fecha_max = date.today()
+            activar_filtro_fecha = st.checkbox("Filtrar gráficas por fechas", value=False)
 
         with col_f2:
             rango_fechas = st.date_input(
                 "Seleccione Desde - Hasta:",
-                value=(fecha_min, fecha_max),
-                min_value=fecha_min,
-                max_value=fecha_max,
+                value=(fecha_min_global, fecha_max_global),
+                min_value=fecha_min_global,
+                max_value=fecha_max_global,
                 format="DD/MM/YYYY",
-                disabled=not activar_filtro_fecha
+                disabled=not activar_filtro_fecha,
+                key="fecha_estadisticas"
             )
 
         with col_f3:
@@ -467,8 +535,9 @@ with tab_estadisticas:
         if activar_filtro_fecha and isinstance(rango_fechas, tuple) and len(rango_fechas) == 2:
             inicio, fin = rango_fechas
             df_filtrado = df_filtrado[
-                (df_filtrado["Fecha"].dt.date >= inicio) &
-                (df_filtrado["Fecha"].dt.date <= fin)
+                df_filtrado["Fecha"].notna() &
+                (df_filtrado["Fecha"] >= inicio) &
+                (df_filtrado["Fecha"] <= fin)
             ]
 
         if not df_filtrado.empty:
