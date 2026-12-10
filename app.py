@@ -164,7 +164,6 @@ try:
 
                 # 2. Todas las palabras buscadas deben estar presentes en el registro (AND estricto)
                 if all(tok in texto_completo for tok in tokens):
-                    # Sub-prioridad si la frase exacta está en descripción o sinónimos
                     if q_limpia in desc_norm or q_limpia in sin_norm:
                         exactos_codigo.append(r)
                     else:
@@ -221,7 +220,8 @@ try:
         return archivo_creado.get("webViewLink", "")
 
     @st.cache_data(ttl=300, show_spinner="Cargando catálogo desde Google Sheets...")
-    def cargar_datos(_gc, nombre_sheet: str) -> dict:
+    def leer_hojas_crudas(_gc, nombre_sheet: str) -> dict:
+        """Devuelve solo tipos nativos (dict de listas) para evitar errores de pickle en st.cache_data."""
         ss = _gc.open(nombre_sheet)
         hojas = ss.worksheets()
         if not hojas:
@@ -229,11 +229,12 @@ try:
         rangos = [f"'{ws.title}'" for ws in hojas]
         respuesta_lote = ss.values_batch_get(rangos)
         value_ranges = respuesta_lote.get("valueRanges", [])
+        return {ws.title: vr.get("values", []) for ws, vr in zip(hojas, value_ranges)}
 
+    def cargar_datos(_gc, nombre_sheet: str) -> dict:
+        datos_crudos = leer_hojas_crudas(_gc, nombre_sheet)
         objetos_maquinas = {}
-        for ws, vr in zip(hojas, value_ranges):
-            titulo = ws.title
-            filas = vr.get("values", [])
+        for titulo, filas in datos_crudos.items():
             lista_rep = []
             for f in filas[1:]:
                 if len(f) >= 4 and any(f):
@@ -1062,7 +1063,6 @@ try:
                 placeholder="Ej: rodamiento 6205  |  cilindro festo  |  sensor inductivo"
             )
 
-        # Filtros específicos para acotar rápido pedidos generales o grandes
         col_f_doc, col_f_art, col_f_fecha_chk, col_f_fecha_in = st.columns([1.1, 1.1, 0.9, 1.4])
         with col_f_doc:
             filtro_doc = st.text_input("Filtrar por Nro. Pedido / Doc.:", placeholder="Ej: 4500123...")
@@ -1105,7 +1105,6 @@ try:
                 label_visibility="collapsed"
             )
 
-        # 1. Universo inicial por máquina
         universo_repuestos = []
         if seleccion == "TODAS LAS MÁQUINAS":
             for m in maquinas.values():
@@ -1113,7 +1112,6 @@ try:
         else:
             universo_repuestos = maquinas[seleccion].repuestos
 
-        # 2. Aplicar filtros exactos previos (Doc, Artículo, Fechas)
         if filtro_doc.strip():
             doc_q = filtro_doc.strip().lower()
             universo_repuestos = [
@@ -1135,7 +1133,6 @@ try:
                 if r.fecha_obj is not None and (f_inicio <= r.fecha_obj <= f_fin)
             ]
 
-        # 3. Búsqueda por texto o IA
         resultados_totales = []
 
         if usar_ia and (texto_busqueda.strip() or foto_busqueda is not None):
@@ -1191,7 +1188,6 @@ try:
 
         if resultados_totales:
             if agrupar_por_articulo:
-                # Vista resumida por artículo único
                 resumen_art = {}
                 for r in resultados_totales:
                     clave = r.nro_articulo.strip() or r.descripcion_articulo.strip()
