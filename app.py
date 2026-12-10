@@ -372,13 +372,14 @@ def _buscar_pestana_zeta(pestanas_ordenadas: list) -> Optional[str]:
 
 def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list) -> str:
     """
-    Detecta de forma insensible a MAYÚSCULAS/minúsculas:
+    Detecta de forma insensible a MAYÚSCULAS/minúsculas y espacios extra:
     - Pestañas con decimales (Planta 5.1)
     - Sopladora Z / Máquina Z / Zeta / Z
+    - Ekou 1 / Ekou 2 / etc.
     - Nissei (70-1, 70/1, 70-2, 70/2, 250-1, 250/1, 250-2, 250/2...)
     - Husky (1..N, XL...)
     """
-    defecto = next((p for p in lista_pestanas if p.lower() == "pedidos generales"), lista_pestanas[0])
+    defecto = next((p for p in lista_pestanas if p.strip().lower() == "pedidos generales"), lista_pestanas[0])
     texto_raw = f"{texto_comentario} {descripcion}"
     texto_norm = _normalizar_token_maquina(texto_raw)
 
@@ -386,15 +387,17 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
         return defecto
 
     pestanas_ordenadas = sorted(
-        [p for p in lista_pestanas if p.lower() != "pedidos generales"],
+        [p for p in lista_pestanas if p.strip().lower() != "pedidos generales"],
         key=lambda x: len(_normalizar_token_maquina(x)),
         reverse=True
     )
 
-    # 1. Coincidencia directa por nombre completo de pestaña (insensible a mayúsculas/minúsculas y protegiendo 5.1)
+    # 1. Coincidencia directa por nombre completo de pestaña (insensible a mayúsculas/minúsculas, espacios y protegiendo 5.1)
     coincidencias = []
     for pest in pestanas_ordenadas:
         pest_norm = _normalizar_token_maquina(pest)
+        if not pest_norm:
+            continue
         patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9]|\.\d)"
         if re.search(patron, texto_norm):
             coincidencias.append(pest)
@@ -402,13 +405,27 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     if len(coincidencias) == 1:
         return coincidencias[0]
 
-    # 2. Alias Sopladora Z / Máquina Z / Zeta / Z (en mayúsculas o minúsculas)
+    # 2. Detección específica para Ekou + número (ej. "ekou 2", "EKOU 2", "ekou-2", "ekou2")
+    m_ekou = re.search(r"\bekou\s*(\d+)\b", texto_norm)
+    if m_ekou:
+        num_ekou = m_ekou.group(1)
+        candidatas_ekou = [
+            p for p in pestanas_ordenadas
+            if "ekou" in p.lower() and re.search(
+                r"(?<![a-z0-9])" + re.escape(num_ekou) + r"(?![a-z0-9])",
+                _normalizar_token_maquina(p)
+            )
+        ]
+        if len(candidatas_ekou) == 1:
+            return candidatas_ekou[0]
+
+    # 3. Alias Sopladora Z / Máquina Z / Zeta / Z (en mayúsculas o minúsculas)
     if re.search(r"\b(sopladora\s*z(?:eta)?|maquina\s*z(?:eta)?|zeta)\b", texto_norm) or re.search(r"(?:^|[,.;:\s])z(?:$|[,.;:\s])", texto_norm):
         pest_z = _buscar_pestana_zeta(pestanas_ordenadas)
         if pest_z:
             return pest_z
 
-    # 3. Variantes Nissei: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "250-2", "250/2", "nissei 702"
+    # 4. Variantes Nissei: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "250-2", "250/2", "nissei 702"
     m_nissei = re.search(r"\bnissei\s*(\d{2,3})(?:\s+(\d+))?\b", texto_norm)
     if m_nissei:
         pest_n = _buscar_pestana_nissei(m_nissei.group(1), m_nissei.group(2), pestanas_ordenadas)
@@ -421,7 +438,7 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
         if pest_n:
             return pest_n
 
-    # 4. Variantes Husky + número o letra (ej. "husky 4", "HUSKY 4", "husky xl")
+    # 5. Variantes Husky + número o letra (ej. "husky 4", "HUSKY 4", "husky xl")
     m_husky = re.search(r"\bhusky\s*(\d+|[a-z]{1,3})\b", texto_norm)
     if m_husky:
         id_husky = m_husky.group(1)
@@ -438,7 +455,7 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     return defecto
 
 def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Normaliza columnas, fechas DD/MM/YYYY, posiciones y pre-asigna la máquina destino de todas las filas."""
+    """Normaliza columnas, fechas DD/MM/YYYY, propaga notas del documento y pre-asigna la máquina destino."""
     mapa_cols = {}
     for col in df_crudo.columns:
         c_low = str(col).lower().strip()
@@ -538,10 +555,8 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
         query_img = quote_plus(f"{art} {desc}".strip())
         link_img = f"https://www.google.com/search?tbm=isch&q={query_img}"
 
-        maquina_inicial = preclasificar_fila_rapida(prob_raw, desc, lista_pestanas)
-
         registros_base.append({
-            "Máquina Destino": maquina_inicial,
+            "Máquina Destino": "",
             "Pos.": pos_item,
             "Nro. Documento": doc,
             "Fecha": fecha_str,
@@ -555,7 +570,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
 
     df_resultado = pd.DataFrame(registros_base)
 
-    # Propagar nota/comentario si solo venía en la primera fila de un documento
+    # 1. Propagar nota/comentario del documento a todas sus posiciones ANTES de clasificar
     if not df_resultado.empty:
         for doc_id, grupo in df_resultado.groupby("Nro. Documento", sort=False):
             if doc_id:
@@ -566,10 +581,18 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
                         if not df_resultado.at[idx, "Problema / Referencia"].strip():
                             df_resultado.at[idx, "Problema / Referencia"] = nota_completa
 
+        # 2. Clasificar todas las filas con el comentario ya completo
+        for idx in df_resultado.index:
+            df_resultado.at[idx, "Máquina Destino"] = preclasificar_fila_rapida(
+                df_resultado.at[idx, "Problema / Referencia"],
+                df_resultado.at[idx, "Descripción"],
+                lista_pestanas
+            )
+
     return df_resultado
 
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Refina la máquina destino (Planta 5.1, Sopladora Z/Zeta, Nissei 70-1/70/1/250-1/250/2, Husky), limpia motivo y genera sinónimos."""
+    """Refina la máquina destino (Ekou 2, Planta 5.1, Sopladora Z/Zeta, Nissei 70-1/70/1/250-1/250/2, Husky), limpia motivo y genera sinónimos."""
     api_key = st.secrets.get("gemini_api_key", "")
     if not api_key:
         st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
@@ -613,18 +636,20 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
         REGLAS ESTRICTAS DE CLASIFICACIÓN (sin importar MAYÚSCULAS o minúsculas):
-        1. **SOPLADORA Z / MÁQUINA Z / ZETA / Z**:
+        1. **EKOU 1 / EKOU 2**:
+           - Si el texto menciona "ekou 2", "EKOU 2", "maquina ekou 2", etc., elige la pestaña exacta correspondiente a Ekou 2 (ej. "ekou 2").
+        2. **SOPLADORA Z / MÁQUINA Z / ZETA / Z**:
            - "Sopladora Z", "Sopladora Zeta", "Maquina Z", "Máquina Z", "Maquina Zeta", "Zeta" o "Z" son EXACTAMENTE LA MISMA MÁQUINA. Asígnala siempre a la pestaña correspondiente a Z / Zeta de la lista (ej. "MAQUINA Z", "Sopladora Z" o "Zeta").
-        2. **Planta 5.1** vs **planta 5**:
+        3. **Planta 5.1** vs **planta 5**:
            - Si dice "planta 5.1" (o "PLANTA 5.1"), elige exactamente la pestaña "Planta 5.1" y nunca "planta 5".
-        3. **NISSEI**:
+        4. **NISSEI**:
            - El usuario escribe las Nissei con guion, barra o sin separador, en mayúsculas o minúsculas: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702". Haz coincidir cada una con su pestaña exacta en la lista.
-        4. **HUSKY**:
+        5. **HUSKY**:
            - Distingue el número o letra exacto ("husky 4" / "HUSKY 4" -> pestaña de Husky 4, nunca Husky 1 ni Nissei).
            - Si menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si corresponde).
-        5. Interpreta los prefijos de posición dentro de "comentario_pedido":
+        6. Interpreta los prefijos de posición dentro de "comentario_pedido":
            - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
-        6. Para CADA ítem debes generar obligatoriamente:
+        7. Para CADA ítem debes generar obligatoriamente:
            - "id": el mismo entero recibido.
            - "pestana": nombre EXACTO de la lista de pestañas proporcionada.
            - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de las demás posiciones).
@@ -1093,7 +1118,7 @@ with tab_importar:
 
             with col_btn2:
                 if st.session_state.get("ia_aplicada_lote"):
-                    st.success("✅ IA aplicada: destinos por posición, Sopladora Z/Zeta, Planta 5.1, Nissei/Husky y sinónimos generados.")
+                    st.success("✅ IA aplicada: destinos por posición, Ekou, Sopladora Z/Zeta, Planta 5.1, Nissei/Husky y sinónimos generados.")
                 else:
                     st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
@@ -1128,6 +1153,8 @@ with tab_importar:
                     total_guardados = 0
 
                     for nombre_pestana, grupo in agrupado:
+                        if not str(nombre_pestana).strip():
+                            continue
                         ws = ss.worksheet(nombre_pestana)
                         filas_a_insertar = []
                         for _, r in grupo.iterrows():
