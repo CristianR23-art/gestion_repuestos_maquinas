@@ -318,14 +318,50 @@ def generar_sinonimos_con_ia(nro_articulo: str, descripcion: str, problema: str 
     return respuesta.text.strip().rstrip(".")
 
 def _normalizar_token_maquina(texto: str) -> str:
-    """Normaliza espacios y guiones para comparar 'husky 4' con 'husky-4' o 'nissei 250-1' con 'nissei 250'."""
+    """
+    Normaliza espacios, guiones y barras ('70/1' -> '70 1', '250-2' -> '250 2')
+    manteniendo los puntos decimales como en 'Planta 5.1'.
+    """
     t = texto.lower().strip()
     t = re.sub(r"[-_/]+", " ", t)
     t = re.sub(r"\s+", " ", t)
     return t
 
+def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_ordenadas: list) -> Optional[str]:
+    """Busca la pestaña Nissei exacta comparando combinaciones como '70-1', '70/1', '701', '250-2', '250/2', '2502'."""
+    pestanas_nissei = [p for p in pestanas_ordenadas if "nissei" in p.lower()]
+    if not pestanas_nissei:
+        return None
+
+    if sub_num:
+        # 1. Coincidencia exacta con espacio normalizado (ej. 'nissei 70 1' o 'nissei 250 2')
+        exactas = [
+            p for p in pestanas_nissei
+            if re.search(rf"\bnissei\s*{re.escape(tonelaje)}\s*{re.escape(sub_num)}\b", _normalizar_token_maquina(p))
+        ]
+        if len(exactas) == 1:
+            return exactas[0]
+
+        # 2. Coincidencia compacta sin separador (ej. 'nissei 701' o 'nissei 2502')
+        compactas = [
+            p for p in pestanas_nissei
+            if re.search(rf"\bnissei\s*{re.escape(tonelaje + sub_num)}\b", _normalizar_token_maquina(p))
+        ]
+        if len(compactas) == 1:
+            return compactas[0]
+
+    # 3. Coincidencia solo por tonelaje (ej. 'nissei 702' cuando viene escrito '702')
+    por_ton = [
+        p for p in pestanas_nissei
+        if re.search(rf"\bnissei\s*{re.escape(tonelaje)}\b", _normalizar_token_maquina(p))
+    ]
+    if len(por_ton) == 1:
+        return por_ton[0]
+
+    return None
+
 def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list) -> str:
-    """Detecta con precisión familia + número de máquina (ej. husky 4, nissei 250-1) antes de llamar a la IA."""
+    """Detecta con precisión pestañas con decimales (Planta 5.1), Nissei (70-1, 70/1, 250-2, 250/2...) y Husky."""
     defecto = "pedidos generales" if "pedidos generales" in lista_pestanas else lista_pestanas[0]
     texto_raw = f"{texto_comentario} {descripcion}".lower()
     texto_norm = _normalizar_token_maquina(texto_raw)
@@ -334,36 +370,40 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     if re.search(r"\b(huskys|nisseis)\b", texto_norm):
         return defecto
 
+    # Ordena de más larga a más corta para evaluar "Planta 5.1" ANTES que "planta 5"
     pestanas_ordenadas = sorted(
         [p for p in lista_pestanas if p.lower() != "pedidos generales"],
         key=lambda x: len(_normalizar_token_maquina(x)),
         reverse=True
     )
 
+    # 1. Coincidencia directa por nombre completo de pestaña (protegiendo decimales como 5.1)
     coincidencias = []
     for pest in pestanas_ordenadas:
         pest_norm = _normalizar_token_maquina(pest)
-        patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9])"
+        patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9]|\.\d)"
         if re.search(patron, texto_norm):
             coincidencias.append(pest)
 
     if len(coincidencias) == 1:
         return coincidencias[0]
 
-    # Coincidencia flexible para Nissei + número (ej. "nissei 250-1" o "nissei 702")
-    m_nissei = re.search(r"\bnissei\s*(\d+)(?:\s*(\d+))?", texto_norm)
+    # 2. Detección específica para variantes Nissei:
+    #    - "nissei 70-1", "nissei 70/1", "nissei 70 1", "nissei 250-2", "nissei 250/2", "nissei 702"
+    m_nissei = re.search(r"\bnissei\s*(\d{2,3})(?:\s+(\d+))?\b", texto_norm)
     if m_nissei:
-        num_principal = m_nissei.group(1)
-        num_sub = m_nissei.group(2)
-        candidatas_nissei = [p for p in pestanas_ordenadas if "nissei" in p.lower() and num_principal in p]
-        if num_sub:
-            exactas = [p for p in candidatas_nissei if num_sub in _normalizar_token_maquina(p).split()]
-            if len(exactas) == 1:
-                return exactas[0]
-        if len(candidatas_nissei) == 1:
-            return candidatas_nissei[0]
+        pest_n = _buscar_pestana_nissei(m_nissei.group(1), m_nissei.group(2), pestanas_ordenadas)
+        if pest_n:
+            return pest_n
 
-    # Coincidencia flexible para Husky + número o letra (ej. "husky 4" o "husky xl")
+    #    - También si escribe solo el código numérico típico de Nissei (ej. "70/1", "70-2", "250/1", "250-2")
+    m_cod_nissei = re.search(r"\b(70|250)\s*[-/]\s*(\d+)\b", texto_raw)
+    if m_cod_nissei:
+        pest_n = _buscar_pestana_nissei(m_cod_nissei.group(1), m_cod_nissei.group(2), pestanas_ordenadas)
+        if pest_n:
+            return pest_n
+
+    # 3. Detección específica para Husky + número o letra (ej. "husky 4", "husky-4", "husky xl")
     m_husky = re.search(r"\bhusky\s*(\d+|[a-z]{1,3})\b", texto_norm)
     if m_husky:
         id_husky = m_husky.group(1)
@@ -380,7 +420,7 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     return defecto
 
 def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Normaliza columnas (sin confundir 'Descripción artículo/serv.' con 'Número de artículo'), fechas DD/MM/YYYY y posiciones."""
+    """Normaliza columnas, fechas DD/MM/YYYY, posiciones y pre-asigna la máquina destino de todas las filas."""
     mapa_cols = {}
     for col in df_crudo.columns:
         c_low = str(col).lower().strip()
@@ -401,7 +441,6 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
         elif any(k in c_low for k in ["sinon", "alias"]):
             mapa_cols["sinonimos"] = col
 
-    # Respaldo por posición estándar (A=Doc, B=Fecha, C=Artículo, D=Descripción, E=Cantidad, F=Comentarios)
     cols_lista = list(df_crudo.columns)
     if "nro_documento" not in mapa_cols and len(cols_lista) > 0:
         mapa_cols["nro_documento"] = cols_lista[0]
@@ -512,7 +551,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
     return df_resultado
 
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Refina la máquina destino (distinguiendo Husky/Nissei y sus números), limpia el motivo y genera sinónimos con IA."""
+    """Refina la máquina destino (Planta 5.1, Nissei 70-1/70/1/250-1/250/2, Husky), limpia motivo y genera sinónimos."""
     api_key = st.secrets.get("gemini_api_key", "")
     if not api_key:
         st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
@@ -555,13 +594,14 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
         REGLAS ESTRICTAS DE CLASIFICACIÓN:
-        1. Presta MÁXIMA ATENCIÓN al nombre de la máquina y su NÚMERO DE IDENTIFICACIÓN exacto, especialmente entre familias **HUSKY** y **NISSEI**:
-           - Si el texto dice "husky 4", elige la pestaña exacta de Husky 4 (nunca Husky 1 ni Nissei).
-           - Si el texto dice "nissei 250-1" o "nissei 702", elige la pestaña exacta de Nissei con ese número de identificación.
-           - Si el texto menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o "planta 3" si existe y corresponde a toda esa planta).
+        1. Presta MÁXIMA ATENCIÓN a los nombres con decimales y números de identificación exactos:
+           - **Planta 5.1** vs **planta 5**: Si dice "planta 5.1", elige exactamente "Planta 5.1" (si está en la lista) y nunca "planta 5".
+           - **NISSEI**: El usuario escribe las Nissei con guion, barra o sin separador, por ejemplo: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702". Haz coincidir cada una con su pestaña exacta en la lista de Google Sheets (por ejemplo, si el texto dice "nissei 70/1" o "70-1", busca la pestaña de Nissei 70-1 / 70/1; si dice "nissei 250/2" o "250-2", busca la pestaña de Nissei 250-2 / 250/2).
+           - **HUSKY**: Distingue el número o letra exacto ("husky 4" -> pestaña de Husky 4, nunca Husky 1 ni Nissei).
+           - Si el texto menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si corresponde).
         2. Interpreta los prefijos de posición dentro de "comentario_pedido":
            - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
-           - Ejemplo: "pp(1-4): conexion de bomba sistema PCI planta 5.1. sp(5): Reposicion de acople vulcan para bombas de vacio en planta 3. tp(6): Reposición de stock para reserva ante eventual fall. husky 4, planta 3" -> Posiciones 1..4 van a la pestaña de sistema PCI / planta 5.1; Posición 5 va a bombas de vacio / planta 3; Posición 6 va a la pestaña exacta de Husky 4.
+           - Ejemplo: "pp(1-4): conexion de bomba sistema PCI planta 5.1. sp(5): Reposicion de acople vulcan para bombas de vacio en planta 3. tp(6): Reposición de stock para reserva ante eventual fall. husky 4, planta 3" -> Posiciones 1..4 van a "Planta 5.1"; Posición 5 va a "planta 3"; Posición 6 va a la pestaña exacta de Husky 4.
         3. Para CADA ítem debes generar obligatoriamente:
            - "id": el mismo entero recibido.
            - "pestana": nombre EXACTO de la lista de pestañas proporcionada.
@@ -645,8 +685,11 @@ with st.sidebar:
     st.header("Control de Datos")
     if st.button("🔄 Sincronizar con Google Sheets", use_container_width=True):
         st.cache_data.clear()
+        for k in ["df_lote_listo", "archivo_lote_actual", "ia_aplicada_lote"]:
+            if k in st.session_state:
+                del st.session_state[k]
         st.rerun()
-    st.caption("Los datos se actualizan automáticamente cada 5 minutos o al presionar este botón.")
+    st.caption("Presiona este botón si agregaste pestañas nuevas en Google Sheets o quieres actualizar al instante.")
 
 tab_buscar, tab_nuevo, tab_estadisticas, tab_importar = st.tabs([
     "🔍 Buscar Repuestos",
@@ -1027,7 +1070,7 @@ with tab_importar:
 
             with col_btn2:
                 if st.session_state.get("ia_aplicada_lote"):
-                    st.success("✅ IA aplicada: destinos por posición, Husky/Nissei y sinónimos generados.")
+                    st.success("✅ IA aplicada: destinos por posición, Planta 5.1, Nissei/Husky y sinónimos generados.")
                 else:
                     st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
