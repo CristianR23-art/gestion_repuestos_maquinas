@@ -366,9 +366,9 @@ def _extraer_segmento_posicion(comentario: str, pos: int) -> str:
 
     return comentario
 
-def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_ordenadas: list) -> Optional[str]:
+def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_maquinas: list) -> Optional[str]:
     """Busca la pestaña Nissei exacta comparando combinaciones como '70-1', '70/1', '701', '250-2', '250/2', '2502'."""
-    pestanas_nissei = [p for p in pestanas_ordenadas if "nissei" in p.lower()]
+    pestanas_nissei = [p for p in pestanas_maquinas if "nissei" in p.lower()]
     if not pestanas_nissei:
         return None
 
@@ -396,82 +396,102 @@ def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_orden
 
     return None
 
-def _buscar_pestana_zeta(pestanas_ordenadas: list) -> Optional[str]:
+def _buscar_pestana_zeta(pestanas_maquinas: list) -> Optional[str]:
     """Localiza en Google Sheets la pestaña correspondiente a Máquina Z / Sopladora Z / Zeta (mayúsculas o minúsculas)."""
-    for pest in pestanas_ordenadas:
+    for pest in pestanas_maquinas:
         p_norm = _normalizar_token_maquina(pest)
         if re.search(r"\b(zeta|(?:maquina|sopladora)\s*z)\b", p_norm) or p_norm == "z":
             return pest
     return None
 
+def _es_pestana_planta(nombre_pestana: str) -> bool:
+    """Devuelve True si la pestaña corresponde a una planta general (ej. 'planta 3', 'planta 4', 'Planta 5.1')."""
+    p_norm = _normalizar_token_maquina(nombre_pestana)
+    return bool(re.match(r"^planta\s*\d+(?:\.\d+)?$", p_norm))
+
 def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list, pos_item: int = 1) -> str:
     """
-    Detecta de forma insensible a MAYÚSCULAS/minúsculas y por posición (pp/sp/tp):
-    - Pestañas con decimales (Planta 5.1)
-    - Sopladora Z / Máquina Z / Zeta / Z
-    - Ekou 1 / Ekou 2
-    - Magplastic (independiente de Multipack)
-    - Multipack (1, 2, 3, 4)
-    - Nissei (70-1, 70/1, 70-2, 70/2, 250-1, 250/1, 250-2, 250/2...)
-    - Husky (1..N, XL...)
+    PRIORIZA SIEMPRE LA MÁQUINA ESPECÍFICA POR ENCIMA DE LA PLANTA GENERAL.
+    Solo asigna una planta ('planta 3', 'planta 4', 'Planta 5.1') si no se detectó ninguna máquina específica.
     """
     defecto = next((p for p in lista_pestanas if p.strip().lower() == "pedidos generales"), lista_pestanas[0])
     segmento_pos = _extraer_segmento_posicion(texto_comentario, pos_item)
     texto_raw = f"{segmento_pos} {descripcion}"
     texto_norm = _normalizar_token_maquina(texto_raw)
 
+    # Si menciona plurales genéricos sin distinguir ("huskys", "nisseis"), va a pedidos generales
     if re.search(r"\b(huskys|nisseis)\b", texto_norm):
         return defecto
 
-    pestanas_ordenadas = sorted(
+    pestanas_validas = sorted(
         [p for p in lista_pestanas if p.strip().lower() != "pedidos generales"],
         key=lambda x: len(_normalizar_token_maquina(x)),
         reverse=True
     )
 
-    # 1. Coincidencia directa por nombre completo de pestaña (insensible a mayúsculas/minúsculas, espacios y protegiendo 5.1)
-    coincidencias = []
-    for pest in pestanas_ordenadas:
+    # Separar máquinas específicas de plantas generales
+    pestanas_maquinas = [p for p in pestanas_validas if not _es_pestana_planta(p)]
+    pestanas_plantas = [p for p in pestanas_validas if _es_pestana_planta(p)]
+
+    # =========================================================================
+    # ETAPA 1: BUSCAR SIEMPRE PRIMERO ENTRE LAS MÁQUINAS ESPECÍFICAS
+    # =========================================================================
+
+    # 1A. Coincidencia directa por nombre completo de máquina
+    coincidencias_maq = []
+    for pest in pestanas_maquinas:
         pest_norm = _normalizar_token_maquina(pest)
         if not pest_norm:
             continue
         patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9]|\.\d)"
         if re.search(patron, texto_norm):
-            coincidencias.append(pest)
+            coincidencias_maq.append(pest)
 
-    if len(coincidencias) == 1:
-        return coincidencias[0]
+    if len(coincidencias_maq) == 1:
+        return coincidencias_maq[0]
 
-    # 2. Detección específica para Magplastic + número (ej. "magplastic 3", "MAGPLASTIC 3", "magplastic-3")
+    # 1B. SACMI / CCM32 / FSM12L
+    if re.search(r"\b(sacmi|ccm\s*32|fsm\s*12l)\b", texto_norm):
+        candidatas_sacmi = [
+            p for p in pestanas_maquinas
+            if "sacmi" in p.lower() or "ccm" in p.lower()
+        ]
+        if len(candidatas_sacmi) == 1:
+            return candidatas_sacmi[0]
+        ccm32 = next((p for p in candidatas_sacmi if "32" in p), None)
+        if ccm32:
+            return ccm32
+
+    # 1C. Magplastic + número (independiente de Multipack)
     m_mag = re.search(r"\bmagplastic\s*(\d+)\b", texto_norm)
     if m_mag:
         num_m = m_mag.group(1)
         candidatas_mag = [
-            p for p in pestanas_ordenadas
+            p for p in pestanas_maquinas
             if "magplastic" in p.lower()
             and re.search(r"(?<![a-z0-9])" + re.escape(num_m) + r"(?![a-z0-9])", _normalizar_token_maquina(p))
         ]
         if len(candidatas_mag) == 1:
             return candidatas_mag[0]
 
-    # 3. Detección específica para Multipack + número (ej. "multipack 3", "MULTIPACK 3")
+    # 1D. Multipack + número
     m_mul = re.search(r"\bmultipack\s*(\d+)\b", texto_norm)
     if m_mul:
         num_mul = m_mul.group(1)
         candidatas_mul = [
-            p for p in pestanas_ordenadas
+            p for p in pestanas_maquinas
             if "multipack" in p.lower()
             and re.search(r"(?<![a-z0-9])" + re.escape(num_mul) + r"(?![a-z0-9])", _normalizar_token_maquina(p))
         ]
         if len(candidatas_mul) == 1:
             return candidatas_mul[0]
 
-    # 4. Detección específica para Ekou + número (ej. "ekou 2", "EKOU 2", "ekou-2", "ekou2")
+    # 1E. Ekou + número (ej. "ekou 2", "EKOU 2")
     m_ekou = re.search(r"\bekou\s*(\d+)\b", texto_norm)
     if m_ekou:
         num_ekou = m_ekou.group(1)
         candidatas_ekou = [
-            p for p in pestanas_ordenadas
+            p for p in pestanas_maquinas
             if "ekou" in p.lower() and re.search(
                 r"(?<![a-z0-9])" + re.escape(num_ekou) + r"(?![a-z0-9])",
                 _normalizar_token_maquina(p)
@@ -480,31 +500,31 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
         if len(candidatas_ekou) == 1:
             return candidatas_ekou[0]
 
-    # 5. Alias Sopladora Z / Máquina Z / Zeta / Z (en mayúsculas o minúsculas)
+    # 1F. Sopladora Z / Máquina Z / Zeta / Z
     if re.search(r"\b(sopladora\s*z(?:eta)?|maquina\s*z(?:eta)?|zeta)\b", texto_norm) or re.search(r"(?:^|[,.;:\s])z(?:$|[,.;:\s])", texto_norm):
-        pest_z = _buscar_pestana_zeta(pestanas_ordenadas)
+        pest_z = _buscar_pestana_zeta(pestanas_maquinas)
         if pest_z:
             return pest_z
 
-    # 6. Variantes Nissei: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "250-2", "250/2", "nissei 702"
+    # 1G. Nissei: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "250-2", "250/2", "nissei 702"
     m_nissei = re.search(r"\bnissei\s*(\d{2,3})(?:\s+(\d+))?\b", texto_norm)
     if m_nissei:
-        pest_n = _buscar_pestana_nissei(m_nissei.group(1), m_nissei.group(2), pestanas_ordenadas)
+        pest_n = _buscar_pestana_nissei(m_nissei.group(1), m_nissei.group(2), pestanas_maquinas)
         if pest_n:
             return pest_n
 
     m_cod_nissei = re.search(r"\b(70|250)\s*[-/]\s*(\d+)\b", texto_raw, flags=re.IGNORECASE)
     if m_cod_nissei:
-        pest_n = _buscar_pestana_nissei(m_cod_nissei.group(1), m_cod_nissei.group(2), pestanas_ordenadas)
+        pest_n = _buscar_pestana_nissei(m_cod_nissei.group(1), m_cod_nissei.group(2), pestanas_maquinas)
         if pest_n:
             return pest_n
 
-    # 7. Variantes Husky + número o letra (ej. "husky 4", "HUSKY 4", "husky xl")
+    # 1H. Husky + número o letra (ej. "husky 4", "HUSKY 4", "husky xl")
     m_husky = re.search(r"\bhusky\s*(\d+|[a-z]{1,3})\b", texto_norm)
     if m_husky:
         id_husky = m_husky.group(1)
         candidatas_husky = [
-            p for p in pestanas_ordenadas
+            p for p in pestanas_maquinas
             if "husky" in p.lower() and re.search(
                 r"(?<![a-z0-9])" + re.escape(id_husky) + r"(?![a-z0-9])",
                 _normalizar_token_maquina(p)
@@ -513,15 +533,35 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
         if len(candidatas_husky) == 1:
             return candidatas_husky[0]
 
-    # 8. Compresor Kaesser / Kaeser (ej. "compresor kaesser p3" -> pestaña de compresor o planta 3)
+    # 1I. Compresor Kaesser / Kaeser (si tiene pestaña propia)
     if "kaesser" in texto_norm or "kaeser" in texto_norm:
-        cand_kaeser = [p for p in pestanas_ordenadas if "kaeser" in p.lower() or "kaesser" in p.lower()]
+        cand_kaeser = [p for p in pestanas_maquinas if "kaeser" in p.lower() or "kaesser" in p.lower()]
         if len(cand_kaeser) == 1:
             return cand_kaeser[0]
-        if "p3" in texto_norm or "planta 3" in texto_norm:
-            p3 = next((p for p in pestanas_ordenadas if _normalizar_token_maquina(p) == "planta 3"), None)
-            if p3:
-                return p3
+
+    # =========================================================================
+    # ETAPA 2: SOLO SI NO HUBO NINGUNA MÁQUINA ESPECÍFICA, BUSCAR PLANTA GENERAL
+    # =========================================================================
+    coincidencias_plantas = []
+    for pest in pestanas_plantas:
+        pest_norm = _normalizar_token_maquina(pest)
+        patron = r"(?<![a-z0-9])" + re.escape(pest_norm) + r"(?![a-z0-9]|\.\d)"
+        if re.search(patron, texto_norm):
+            coincidencias_plantas.append(pest)
+
+    if len(coincidencias_plantas) == 1:
+        return coincidencias_plantas[0]
+
+    # Abreviaturas de planta como "p3" o "p4" cuando no hubo máquina
+    m_p_abrev = re.search(r"\bp\s*(\d+(?:\.\d+)?)\b", texto_norm)
+    if m_p_abrev:
+        num_p = m_p_abrev.group(1)
+        cand_p = [
+            p for p in pestanas_plantas
+            if _normalizar_token_maquina(p) == f"planta {num_p}"
+        ]
+        if len(cand_p) == 1:
+            return cand_p[0]
 
     return defecto
 
@@ -652,7 +692,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
                         if not df_resultado.at[idx, "Problema / Referencia"].strip():
                             df_resultado.at[idx, "Problema / Referencia"] = nota_completa
 
-        # 2. Clasificar todas las filas usando el segmento exacto de su Pos.
+        # 2. Clasificar todas las filas usando el segmento exacto de su Pos. (priorizando siempre máquina > planta)
         for idx in df_resultado.index:
             df_resultado.at[idx, "Máquina Destino"] = preclasificar_fila_rapida(
                 df_resultado.at[idx, "Problema / Referencia"],
@@ -664,7 +704,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
     return df_resultado
 
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Refina la máquina destino (Magplastic, Multipack, Ekou, Planta 5.1, Sopladora Z/Zeta, Nissei, Husky), limpia motivo y genera sinónimos."""
+    """Refina la máquina destino priorizando SIEMPRE máquina > planta, limpia motivo y genera sinónimos."""
     api_key = st.secrets.get("gemini_api_key", "")
     if not api_key:
         st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
@@ -707,21 +747,26 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         Lista EXACTA de pestañas de máquinas/áreas disponibles en Google Sheets:
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
-        REGLAS ESTRICTAS DE CLASIFICACIÓN (sin importar MAYÚSCULAS o minúsculas):
+        REGLA DE ORO (MÁXIMA PRIORIDAD — sin importar MAYÚSCULAS o minúsculas):
+        - **SIEMPRE PRIORIZA LA MÁQUINA ESPECÍFICA POR ENCIMA DE LA PLANTA GENERAL**:
+          Si el comentario de una posición menciona tanto una máquina específica como una planta (por ejemplo: "SACMI CCM32 y FSM12L, planta 4", "ekou 2, planta 3", "husky 4, planta 3", "magplastic 3, planta 4", "sopladora z, planta 3"), DEBES elegir SIEMPRE la pestaña de la máquina específica ("sacmi CCM32", "ekou 2", "husky 4", "magplastic 3", "MAQUINA Z") y NUNCA la pestaña de la planta ("planta 4" / "planta 3").
+          Solo usa una pestaña de planta ("planta 1", "planta 3", "planta 4", "Planta 5.1") cuando NO se mencione ninguna máquina específica en esa posición.
+
+        REGLAS ESPECÍFICAS POR MÁQUINA:
         1. **MAGPLASTIC vs MULTIPACK (SON MÁQUINAS DIFERENTES)**:
-           - Si el texto menciona "magplastic 3" (o "MAGPLASTIC 3"), elige la pestaña exacta de Magplastic (ej. "magplastic 3"). NUNCA la confundas con "multipack 3".
-           - Si el texto menciona "multipack 3", elige la pestaña exacta de Multipack ("multipack 3").
+           - "magplastic 3" -> pestaña de Magplastic ("magplastic 3"). NUNCA la confundas con "multipack 3".
+           - "multipack 3" -> pestaña de Multipack ("multipack 3").
         2. **EKOU 1 / EKOU 2**:
-           - Si menciona "ekou 2", "EKOU 2", "maquina ekou 2", elige la pestaña de Ekou 2.
+           - "ekou 2" / "EKOU 2" / "maquina ekou 2" -> pestaña de Ekou 2.
         3. **SOPLADORA Z / MÁQUINA Z / ZETA / Z**:
            - "Sopladora Z", "Sopladora Zeta", "Maquina Z", "Máquina Z", "Maquina Zeta", "Zeta" o "Z" son EXACTAMENTE LA MISMA MÁQUINA. Asígnala siempre a la pestaña de Z / Zeta (ej. "MAQUINA Z", "Sopladora Z" o "Zeta").
         4. **Planta 5.1** vs **planta 5**:
-           - Si dice "planta 5.1" (o "PLANTA 5.1"), elige exactamente la pestaña "Planta 5.1" y nunca "planta 5".
+           - Si no hay máquina específica y dice "planta 5.1" (o "PLANTA 5.1"), elige "Planta 5.1" y nunca "planta 5".
         5. **NISSEI**:
-           - El usuario escribe las Nissei con guion, barra o sin separador, en mayúsculas o minúsculas: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702". Haz coincidir cada una con su pestaña exacta en la lista.
+           - "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702" -> pestaña exacta correspondiente.
         6. **HUSKY**:
-           - Distingue el número o letra exacto ("husky 4" / "HUSKY 4" -> pestaña de Husky 4, nunca Husky 1 ni Nissei).
-           - Si menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si corresponde).
+           - "husky 4" / "HUSKY 4" -> pestaña exacta de Husky 4.
+           - Si menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si solo habla de stock general de planta).
         7. Interpreta los prefijos de posición dentro de "comentario_pedido":
            - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
         8. Para CADA ítem debes generar obligatoriamente:
@@ -1193,7 +1238,7 @@ with tab_importar:
 
             with col_btn2:
                 if st.session_state.get("ia_aplicada_lote"):
-                    st.success("✅ IA aplicada: destinos por posición, Magplastic, Multipack, Ekou, Sopladora Z/Zeta, Planta 5.1, Nissei/Husky y sinónimos generados.")
+                    st.success("✅ IA aplicada: destinos por posición (priorizando siempre máquina sobre planta) y sinónimos generados.")
                 else:
                     st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
