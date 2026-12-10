@@ -7,6 +7,7 @@ st.set_page_config(
 )
 
 try:
+    import gc as py_gc
     import json
     import re
     import time
@@ -92,8 +93,8 @@ try:
                 continue
         return None
 
-    # --- MODELO POO ---
-    @dataclass
+    # --- MODELO POO LIGERO (__slots__ para reducir consumo de RAM) ---
+    @dataclass(slots=True)
     class MovimientoRepuesto:
         area_maquina: str
         nro_documento: str
@@ -109,9 +110,14 @@ try:
         def __post_init__(self):
             if self.fecha_obj is None:
                 self.fecha_obj = parsear_fecha_ddmmyyyy(self.fecha_contabilizacion)
-            if not self.link_referencia and self.descripcion_articulo:
+
+        def obtener_link(self) -> str:
+            if self.link_referencia:
+                return self.link_referencia
+            if self.descripcion_articulo:
                 query = quote_plus(f"{self.nro_articulo} {self.descripcion_articulo}".strip())
-                self.link_referencia = f"https://www.google.com/search?tbm=isch&q={query}"
+                return f"https://www.google.com/search?tbm=isch&q={query}"
+            return ""
 
         def to_sheet_row(self) -> list:
             return [
@@ -122,10 +128,10 @@ try:
                 self.sinonimos,
                 self.cantidad,
                 self.problema,
-                self.link_referencia
+                self.obtener_link()
             ]
 
-    @dataclass
+    @dataclass(slots=True)
     class AreaOMaquina:
         nombre: str
         repuestos: List[MovimientoRepuesto] = field(default_factory=list)
@@ -181,8 +187,8 @@ try:
         ).execute()
         return archivo_creado.get("webViewLink", "")
 
-    @st.cache_data(ttl=300)
-    def leer_hojas_crudas(_gc, nombre_sheet: str) -> dict:
+    @st.cache_data(ttl=300, show_spinner="Cargando catálogo desde Google Sheets...")
+    def cargar_datos(_gc, nombre_sheet: str) -> dict:
         ss = _gc.open(nombre_sheet)
         hojas = ss.worksheets()
         if not hojas:
@@ -190,12 +196,11 @@ try:
         rangos = [f"'{ws.title}'" for ws in hojas]
         respuesta_lote = ss.values_batch_get(rangos)
         value_ranges = respuesta_lote.get("valueRanges", [])
-        return {ws.title: vr.get("values", []) for ws, vr in zip(hojas, value_ranges)}
 
-    def cargar_datos(_gc, nombre_sheet: str) -> dict:
-        datos_crudos = leer_hojas_crudas(_gc, nombre_sheet)
         objetos_maquinas = {}
-        for titulo, filas in datos_crudos.items():
+        for ws, vr in zip(hojas, value_ranges):
+            titulo = ws.title
+            filas = vr.get("values", [])
             lista_rep = []
             for f in filas[1:]:
                 if len(f) >= 4 and any(f):
@@ -227,7 +232,7 @@ try:
         prompt = f"""
         Eres un asistente técnico experto en mantenimiento industrial y repuestos de maquinaria.
         Analiza la consulta del técnico y/o la imagen adjunta, y compárala con este catálogo de repuestos disponibles:
-        {json.dumps(catalogo_resumen[:250], ensure_ascii=False)}
+        {json.dumps(catalogo_resumen[:200], ensure_ascii=False)}
 
         Consulta del usuario: "{consulta_texto}"
 
@@ -763,10 +768,6 @@ try:
         return df_upd
 
     def guardar_lote_en_sheets_rapido(_gc, nombre_sheet: str, df_editado: pd.DataFrame) -> int:
-        """
-        1. Expande automáticamente el límite de filas (grid limits) en las pestañas que lo necesiten.
-        2. Inserta todas las filas agrupadas en una única petición values_batch_update.
-        """
         ss = _gc.open(nombre_sheet)
         hojas_existentes = {ws.title: ws for ws in ss.worksheets()}
 
@@ -809,7 +810,6 @@ try:
             if lista_filas:
                 filas_por_pestana[pest] = lista_filas
 
-        # Verificar si alguna pestaña supera su límite actual de filas (row_count) y expandirla en lote
         requests_expandir = []
         for pest, lista_filas in filas_por_pestana.items():
             ws = hojas_existentes[pest]
@@ -968,6 +968,7 @@ try:
                 errores_lotes.append(f"Lote {num_lote}: {ultimo_err}")
 
         barra.empty()
+        py_gc.collect()
         if errores_lotes:
             st.warning(
                 f"Algunos lotes tuvieron demoras de API ({len(errores_lotes)} de {total_lotes}). "
@@ -1001,20 +1002,28 @@ try:
             for k in ["df_lote_listo", "archivo_lote_actual", "ia_aplicada_lote"]:
                 if k in st.session_state:
                     del st.session_state[k]
+            py_gc.collect()
             st.rerun()
         st.caption("Presiona este botón si agregaste pestañas nuevas en Google Sheets o quieres actualizar al instante.")
 
-    tab_buscar, tab_nuevo, tab_estadisticas, tab_importar = st.tabs([
-        "🔍 Buscar Repuestos",
-        "➕ Cargar Nuevo Repuesto / Falla",
-        "📊 Estadísticas y Uso",
-        "📥 Importar y Reorganizar Pedidos"
-    ])
+    # Navegación por módulo activo (evita ejecutar los 4 módulos en memoria al mismo tiempo)
+    seccion_activa = st.radio(
+        "Seleccionar módulo:",
+        [
+            "🔍 Buscar Repuestos",
+            "➕ Cargar Nuevo Repuesto / Falla",
+            "📊 Estadísticas y Uso",
+            "📥 Importar y Reorganizar Pedidos"
+        ],
+        horizontal=True,
+        label_visibility="collapsed"
+    )
+    st.divider()
 
     # ==============================================================================
-    # PESTAÑA 1: BUSCADOR CON FILTRO DE FECHAS (DD/MM/YYYY) + IA
+    # MÓDULO 1: BUSCADOR CON FILTRO DE FECHAS (DD/MM/YYYY) + IA
     # ==============================================================================
-    with tab_buscar:
+    if seccion_activa == "🔍 Buscar Repuestos":
         col1, col2 = st.columns([1, 2])
         with col1:
             opciones = ["TODAS LAS MÁQUINAS"] + list(maquinas.keys())
@@ -1069,7 +1078,7 @@ try:
             img_pil = None
             if foto_busqueda is not None:
                 img_pil = Image.open(foto_busqueda)
-                img_pil.thumbnail((1024, 1024))
+                img_pil.thumbnail((800, 800))
                 st.image(img_pil, caption="Imagen cargada para análisis", width=180)
 
             catalogo_ia = [
@@ -1114,7 +1123,13 @@ try:
             maq_temp = AreaOMaquina(nombre="Filtro", repuestos=universo_repuestos)
             resultados_totales = maq_temp.buscar(texto_busqueda)
 
-        st.write(f"**{len(resultados_totales)}** registros encontrados")
+        total_encontrados = len(resultados_totales)
+        limite_mostrar = 300
+        if total_encontrados > limite_mostrar:
+            st.write(f"**{total_encontrados}** registros encontrados (mostrando los primeros {limite_mostrar} para optimizar memoria; filtra por máquina o palabra clave para acotar).")
+        else:
+            st.write(f"**{total_encontrados}** registros encontrados")
+
         if resultados_totales:
             datos_tabla = [
                 {
@@ -1126,9 +1141,9 @@ try:
                     "Sinónimos": r.sinonimos,
                     "Cant.": r.cantidad,
                     "Problema": r.problema,
-                    "Referencia": r.link_referencia
+                    "Referencia": r.obtener_link()
                 }
-                for r in resultados_totales
+                for r in resultados_totales[:limite_mostrar]
             ]
             st.dataframe(
                 datos_tabla,
@@ -1137,9 +1152,9 @@ try:
             )
 
     # ==============================================================================
-    # PESTAÑA 2: CARGAR NUEVO REPUESTO / MOVIMIENTO (CON GENERADOR DE SINÓNIMOS IA)
+    # MÓDULO 2: CARGAR NUEVO REPUESTO / MOVIMIENTO (CON GENERADOR DE SINÓNIMOS IA)
     # ==============================================================================
-    with tab_nuevo:
+    elif seccion_activa == "➕ Cargar Nuevo Repuesto / Falla":
         st.subheader("Registrar repuesto nuevo o movimiento")
 
         if "sinonimos_sugeridos" not in st.session_state:
@@ -1179,7 +1194,7 @@ try:
                         img_temp = None
                         if foto_subida is not None:
                             img_temp = Image.open(foto_subida)
-                            img_temp.thumbnail((1024, 1024))
+                            img_temp.thumbnail((800, 800))
                         with st.spinner("Generando sinónimos técnicos..."):
                             sugeridos = generar_sinonimos_con_ia(nro_art, desc_art, problema_art, img_temp)
                             st.session_state["sinonimos_sugeridos"] = sugeridos
@@ -1204,7 +1219,7 @@ try:
                         img_temp = None
                         if foto_subida is not None:
                             img_temp = Image.open(foto_subida)
-                            img_temp.thumbnail((1024, 1024))
+                            img_temp.thumbnail((800, 800))
                         with st.spinner("Generando sinónimos automáticamente antes de guardar..."):
                             sinonimos_final = generar_sinonimos_con_ia(nro_art, desc_art, problema_art, img_temp)
                     except Exception as e:
@@ -1239,12 +1254,13 @@ try:
                 ws.append_row(nuevo_obj.to_sheet_row())
                 st.session_state["sinonimos_sugeridos"] = ""
                 st.cache_data.clear()
+                py_gc.collect()
                 st.success(f"Repuesto '{nro_art}' guardado en '{maq_destino}' con sinónimos: {sinonimos_final}")
 
     # ==============================================================================
-    # PESTAÑA 3: ESTADÍSTICAS DE USO Y FRECUENCIA CON FILTRO DE FECHAS (DD/MM/YYYY)
+    # MÓDULO 3: ESTADÍSTICAS DE USO Y FRECUENCIA CON FILTRO DE FECHAS (DD/MM/YYYY)
     # ==============================================================================
-    with tab_estadisticas:
+    elif seccion_activa == "📊 Estadísticas y Uso":
         st.subheader("📊 Análisis de Uso y Frecuencia de Insumos")
 
         todos_los_movimientos = []
@@ -1279,8 +1295,7 @@ try:
                 lista_maquinas = ["Todas las máquinas"] + sorted(df_uso["Máquina"].unique().tolist())
                 maq_seleccionada = st.selectbox("Filtrar estadísticas por máquina:", lista_maquinas)
 
-            df_filtrado = df_uso.copy()
-
+            df_filtrado = df_uso
             if maq_seleccionada != "Todas las máquinas":
                 df_filtrado = df_filtrado[df_filtrado["Máquina"] == maq_seleccionada]
 
@@ -1333,9 +1348,9 @@ try:
             st.info("Aún no hay movimientos registrados para generar las gráficas.")
 
     # ==============================================================================
-    # PESTAÑA 4: IMPORTAR ARCHIVO DE PEDIDOS Y REORGANIZAR POR MÁQUINA
+    # MÓDULO 4: IMPORTAR ARCHIVO DE PEDIDOS Y REORGANIZAR POR MÁQUINA
     # ==============================================================================
-    with tab_importar:
+    elif seccion_activa == "📥 Importar y Reorganizar Pedidos":
         st.subheader("📥 Importación Masiva y Clasificación Automática por Máquina")
         st.markdown(
             "Sube un archivo **Excel (.xlsx, .xls)** o **CSV** con nuevos pedidos. "
@@ -1358,6 +1373,9 @@ try:
                         df_subido = pd.read_excel(archivo_lote)
 
                     df_preparado = preparar_dataframe_base(df_subido, list(maquinas.keys()))
+                    del df_subido
+                    py_gc.collect()
+
                     st.session_state["archivo_lote_actual"] = clave_archivo
                     st.session_state["df_lote_listo"] = df_preparado
                     st.session_state["ia_aplicada_lote"] = False
@@ -1379,6 +1397,7 @@ try:
                         st.session_state["df_lote_listo"] = df_procesado
                         st.session_state["ia_aplicada_lote"] = True
                         st.session_state["version_lote"] += 1
+                        py_gc.collect()
                         st.rerun()
 
                 with col_btn2:
@@ -1411,6 +1430,7 @@ try:
                             df_mod.loc[mask, "Máquina Destino"] = maq_masiva
                             st.session_state["df_lote_listo"] = df_mod
                             st.session_state["version_lote"] += 1
+                            py_gc.collect()
                             st.rerun()
                         else:
                             st.warning("Ningún artículo coincidió con ese filtro.")
@@ -1443,6 +1463,7 @@ try:
                     if st.button("🔄 Recalcular destinos según Pos. editados", width="stretch"):
                         st.session_state["df_lote_listo"] = recalcular_destinos_por_posicion(df_editado, list(maquinas.keys()))
                         st.session_state["version_lote"] += 1
+                        py_gc.collect()
                         st.rerun()
 
                 with col_acc2:
@@ -1452,6 +1473,7 @@ try:
                             del st.session_state["df_lote_listo"]
                             del st.session_state["archivo_lote_actual"]
                             st.cache_data.clear()
+                            py_gc.collect()
                             st.success(f"¡Carga completada! Se distribuyeron y guardaron **{total_guardados} artículos** en sus respectivas hojas.")
 
             except Exception as e:
