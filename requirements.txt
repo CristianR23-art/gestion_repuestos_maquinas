@@ -3,7 +3,7 @@ gspread
 google-auth
 google-api-python-client
 google-genai
-rapidfuzz
-pillow
 pandas
 openpyxl
+Pillow
+rapidfuzz
