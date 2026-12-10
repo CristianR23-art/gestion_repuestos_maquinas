@@ -317,12 +317,17 @@ def generar_sinonimos_con_ia(nro_articulo: str, descripcion: str, problema: str 
 
     return respuesta.text.strip().rstrip(".")
 
+def _quitar_acentos(texto: str) -> str:
+    """Convierte vocales acentuadas (ej. 'máquina' -> 'maquina') para comparar sin fallos."""
+    reemplazos = str.maketrans("áéíóúüñÁÉÍÓÚÜÑ", "aeiouunAEIOUUN")
+    return texto.translate(reemplazos)
+
 def _normalizar_token_maquina(texto: str) -> str:
     """
-    Normaliza espacios, guiones y barras ('70/1' -> '70 1', '250-2' -> '250 2')
+    Normaliza mayúsculas/minúsculas, acentos, espacios, guiones y barras ('70/1' -> '70 1', '250-2' -> '250 2')
     manteniendo los puntos decimales como en 'Planta 5.1'.
     """
-    t = texto.lower().strip()
+    t = _quitar_acentos(texto).lower().strip()
     t = re.sub(r"[-_/]+", " ", t)
     t = re.sub(r"\s+", " ", t)
     return t
@@ -334,7 +339,6 @@ def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_orden
         return None
 
     if sub_num:
-        # 1. Coincidencia exacta con espacio normalizado (ej. 'nissei 70 1' o 'nissei 250 2')
         exactas = [
             p for p in pestanas_nissei
             if re.search(rf"\bnissei\s*{re.escape(tonelaje)}\s*{re.escape(sub_num)}\b", _normalizar_token_maquina(p))
@@ -342,7 +346,6 @@ def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_orden
         if len(exactas) == 1:
             return exactas[0]
 
-        # 2. Coincidencia compacta sin separador (ej. 'nissei 701' o 'nissei 2502')
         compactas = [
             p for p in pestanas_nissei
             if re.search(rf"\bnissei\s*{re.escape(tonelaje + sub_num)}\b", _normalizar_token_maquina(p))
@@ -350,7 +353,6 @@ def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_orden
         if len(compactas) == 1:
             return compactas[0]
 
-    # 3. Coincidencia solo por tonelaje (ej. 'nissei 702' cuando viene escrito '702')
     por_ton = [
         p for p in pestanas_nissei
         if re.search(rf"\bnissei\s*{re.escape(tonelaje)}\b", _normalizar_token_maquina(p))
@@ -360,24 +362,36 @@ def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_orden
 
     return None
 
+def _buscar_pestana_zeta(pestanas_ordenadas: list) -> Optional[str]:
+    """Localiza en Google Sheets la pestaña correspondiente a Máquina Z / Sopladora Z / Zeta (mayúsculas o minúsculas)."""
+    for pest in pestanas_ordenadas:
+        p_norm = _normalizar_token_maquina(pest)
+        if re.search(r"\b(zeta|(?:maquina|sopladora)\s*z)\b", p_norm) or p_norm == "z":
+            return pest
+    return None
+
 def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pestanas: list) -> str:
-    """Detecta con precisión pestañas con decimales (Planta 5.1), Nissei (70-1, 70/1, 250-2, 250/2...) y Husky."""
-    defecto = "pedidos generales" if "pedidos generales" in lista_pestanas else lista_pestanas[0]
-    texto_raw = f"{texto_comentario} {descripcion}".lower()
+    """
+    Detecta de forma insensible a MAYÚSCULAS/minúsculas:
+    - Pestañas con decimales (Planta 5.1)
+    - Sopladora Z / Máquina Z / Zeta / Z
+    - Nissei (70-1, 70/1, 70-2, 70/2, 250-1, 250/1, 250-2, 250/2...)
+    - Husky (1..N, XL...)
+    """
+    defecto = next((p for p in lista_pestanas if p.lower() == "pedidos generales"), lista_pestanas[0])
+    texto_raw = f"{texto_comentario} {descripcion}"
     texto_norm = _normalizar_token_maquina(texto_raw)
 
-    # Si menciona plurales genéricos ("huskys", "nisseis"), deja para que la IA evalúe el contexto completo
     if re.search(r"\b(huskys|nisseis)\b", texto_norm):
         return defecto
 
-    # Ordena de más larga a más corta para evaluar "Planta 5.1" ANTES que "planta 5"
     pestanas_ordenadas = sorted(
         [p for p in lista_pestanas if p.lower() != "pedidos generales"],
         key=lambda x: len(_normalizar_token_maquina(x)),
         reverse=True
     )
 
-    # 1. Coincidencia directa por nombre completo de pestaña (protegiendo decimales como 5.1)
+    # 1. Coincidencia directa por nombre completo de pestaña (insensible a mayúsculas/minúsculas y protegiendo 5.1)
     coincidencias = []
     for pest in pestanas_ordenadas:
         pest_norm = _normalizar_token_maquina(pest)
@@ -388,22 +402,26 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     if len(coincidencias) == 1:
         return coincidencias[0]
 
-    # 2. Detección específica para variantes Nissei:
-    #    - "nissei 70-1", "nissei 70/1", "nissei 70 1", "nissei 250-2", "nissei 250/2", "nissei 702"
+    # 2. Alias Sopladora Z / Máquina Z / Zeta / Z (en mayúsculas o minúsculas)
+    if re.search(r"\b(sopladora\s*z(?:eta)?|maquina\s*z(?:eta)?|zeta)\b", texto_norm) or re.search(r"(?:^|[,.;:\s])z(?:$|[,.;:\s])", texto_norm):
+        pest_z = _buscar_pestana_zeta(pestanas_ordenadas)
+        if pest_z:
+            return pest_z
+
+    # 3. Variantes Nissei: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "250-2", "250/2", "nissei 702"
     m_nissei = re.search(r"\bnissei\s*(\d{2,3})(?:\s+(\d+))?\b", texto_norm)
     if m_nissei:
         pest_n = _buscar_pestana_nissei(m_nissei.group(1), m_nissei.group(2), pestanas_ordenadas)
         if pest_n:
             return pest_n
 
-    #    - También si escribe solo el código numérico típico de Nissei (ej. "70/1", "70-2", "250/1", "250-2")
-    m_cod_nissei = re.search(r"\b(70|250)\s*[-/]\s*(\d+)\b", texto_raw)
+    m_cod_nissei = re.search(r"\b(70|250)\s*[-/]\s*(\d+)\b", texto_raw, flags=re.IGNORECASE)
     if m_cod_nissei:
         pest_n = _buscar_pestana_nissei(m_cod_nissei.group(1), m_cod_nissei.group(2), pestanas_ordenadas)
         if pest_n:
             return pest_n
 
-    # 3. Detección específica para Husky + número o letra (ej. "husky 4", "husky-4", "husky xl")
+    # 4. Variantes Husky + número o letra (ej. "husky 4", "HUSKY 4", "husky xl")
     m_husky = re.search(r"\bhusky\s*(\d+|[a-z]{1,3})\b", texto_norm)
     if m_husky:
         id_husky = m_husky.group(1)
@@ -551,7 +569,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
     return df_resultado
 
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Refina la máquina destino (Planta 5.1, Nissei 70-1/70/1/250-1/250/2, Husky), limpia motivo y genera sinónimos."""
+    """Refina la máquina destino (Planta 5.1, Sopladora Z/Zeta, Nissei 70-1/70/1/250-1/250/2, Husky), limpia motivo y genera sinónimos."""
     api_key = st.secrets.get("gemini_api_key", "")
     if not api_key:
         st.error("Falta configurar 'gemini_api_key' en Streamlit Secrets para generar sinónimos.")
@@ -561,6 +579,7 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
 
     cliente_ia = genai.Client(api_key=api_key)
     df_resultado = df_base.copy()
+    mapa_pestanas_lower = {p.lower().strip(): p for p in lista_pestanas}
 
     modelos_respaldo = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.0-flash"]
     indices_todos = list(df_resultado.index)
@@ -593,16 +612,19 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         Lista EXACTA de pestañas de máquinas/áreas disponibles en Google Sheets:
         {json.dumps(lista_pestanas, ensure_ascii=False)}
 
-        REGLAS ESTRICTAS DE CLASIFICACIÓN:
-        1. Presta MÁXIMA ATENCIÓN a los nombres con decimales y números de identificación exactos:
-           - **Planta 5.1** vs **planta 5**: Si dice "planta 5.1", elige exactamente "Planta 5.1" (si está en la lista) y nunca "planta 5".
-           - **NISSEI**: El usuario escribe las Nissei con guion, barra o sin separador, por ejemplo: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702". Haz coincidir cada una con su pestaña exacta en la lista de Google Sheets (por ejemplo, si el texto dice "nissei 70/1" o "70-1", busca la pestaña de Nissei 70-1 / 70/1; si dice "nissei 250/2" o "250-2", busca la pestaña de Nissei 250-2 / 250/2).
-           - **HUSKY**: Distingue el número o letra exacto ("husky 4" -> pestaña de Husky 4, nunca Husky 1 ni Nissei).
-           - Si el texto menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si corresponde).
-        2. Interpreta los prefijos de posición dentro de "comentario_pedido":
+        REGLAS ESTRICTAS DE CLASIFICACIÓN (sin importar MAYÚSCULAS o minúsculas):
+        1. **SOPLADORA Z / MÁQUINA Z / ZETA / Z**:
+           - "Sopladora Z", "Sopladora Zeta", "Maquina Z", "Máquina Z", "Maquina Zeta", "Zeta" o "Z" son EXACTAMENTE LA MISMA MÁQUINA. Asígnala siempre a la pestaña correspondiente a Z / Zeta de la lista (ej. "MAQUINA Z", "Sopladora Z" o "Zeta").
+        2. **Planta 5.1** vs **planta 5**:
+           - Si dice "planta 5.1" (o "PLANTA 5.1"), elige exactamente la pestaña "Planta 5.1" y nunca "planta 5".
+        3. **NISSEI**:
+           - El usuario escribe las Nissei con guion, barra o sin separador, en mayúsculas o minúsculas: "nissei 70-1", "nissei 70/1", "70-1", "70/1", "nissei 70-2", "nissei 70/2", "nissei 250-1", "nissei 250/1", "nissei 250-2", "nissei 250/2", "nissei 702". Haz coincidir cada una con su pestaña exacta en la lista.
+        4. **HUSKY**:
+           - Distingue el número o letra exacto ("husky 4" / "HUSKY 4" -> pestaña de Husky 4, nunca Husky 1 ni Nissei).
+           - Si menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si corresponde).
+        5. Interpreta los prefijos de posición dentro de "comentario_pedido":
            - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
-           - Ejemplo: "pp(1-4): conexion de bomba sistema PCI planta 5.1. sp(5): Reposicion de acople vulcan para bombas de vacio en planta 3. tp(6): Reposición de stock para reserva ante eventual fall. husky 4, planta 3" -> Posiciones 1..4 van a "Planta 5.1"; Posición 5 va a "planta 3"; Posición 6 va a la pestaña exacta de Husky 4.
-        3. Para CADA ítem debes generar obligatoriamente:
+        6. Para CADA ítem debes generar obligatoriamente:
            - "id": el mismo entero recibido.
            - "pestana": nombre EXACTO de la lista de pestañas proporcionada.
            - "problema_limpio": solo el motivo específico de esa posición (sin el prefijo pp(1): ni el texto de las demás posiciones).
@@ -633,9 +655,10 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
                 for sug in sugerencias:
                     idx = sug.get("id")
                     if idx in df_resultado.index:
-                        pest = sug.get("pestana", "")
-                        if pest in lista_pestanas:
-                            df_resultado.at[idx, "Máquina Destino"] = pest
+                        pest_raw = str(sug.get("pestana", "")).strip()
+                        pest_exacta = mapa_pestanas_lower.get(pest_raw.lower(), "")
+                        if pest_exacta:
+                            df_resultado.at[idx, "Máquina Destino"] = pest_exacta
                         prob_limpio = str(sug.get("problema_limpio", "")).strip()
                         if prob_limpio:
                             df_resultado.at[idx, "Problema / Referencia"] = prob_limpio
@@ -1070,7 +1093,7 @@ with tab_importar:
 
             with col_btn2:
                 if st.session_state.get("ia_aplicada_lote"):
-                    st.success("✅ IA aplicada: destinos por posición, Planta 5.1, Nissei/Husky y sinónimos generados.")
+                    st.success("✅ IA aplicada: destinos por posición, Sopladora Z/Zeta, Planta 5.1, Nissei/Husky y sinónimos generados.")
                 else:
                     st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
