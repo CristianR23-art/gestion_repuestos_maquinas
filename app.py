@@ -332,39 +332,125 @@ def _normalizar_token_maquina(texto: str) -> str:
     t = re.sub(r"\s+", " ", t)
     return t
 
-def _extraer_segmento_posicion(comentario: str, pos: int) -> str:
+def _parsear_bloques_posicion(comentario: str) -> list:
     """
-    Si el comentario tiene bloques pp(1): ... sp(2): ... tp(3): ..., devuelve solo el segmento
-    correspondiente a la posición 'pos' para evitar mezclar máquinas de otras posiciones.
+    Parsea bloques tipo 'pp(1-4): ... sp(5): ... tp(6): ...' y devuelve una lista de tuplas:
+    [(posiciones_ordenadas_list, texto_segmento), ...]
     """
     if not comentario:
-        return ""
+        return []
     patron = re.finditer(r"\b(?:pp|sp|tp|cp|qp)\s*\(([^)]+)\)\s*:?", comentario, flags=re.IGNORECASE)
     matches = list(patron)
     if not matches:
-        return comentario
+        return []
 
+    bloques = []
     for idx_m, m in enumerate(matches):
         spec = m.group(1).strip()
-        posiciones_incluidas = set()
+        posiciones_incluidas = []
         for parte in spec.split(","):
             parte = parte.strip()
             if "-" in parte:
                 trozos = parte.split("-", 1)
                 if trozos[0].strip().isdigit() and trozos[1].strip().isdigit():
                     inicio_r, fin_r = int(trozos[0].strip()), int(trozos[1].strip())
-                    posiciones_incluidas.update(range(inicio_r, fin_r + 1))
+                    posiciones_incluidas.extend(range(inicio_r, fin_r + 1))
             elif parte.isdigit():
-                posiciones_incluidas.add(int(parte))
+                posiciones_incluidas.append(int(parte))
 
-        if pos in posiciones_incluidas:
-            inicio_texto = m.end()
-            fin_texto = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(comentario)
-            segmento = comentario[inicio_texto:fin_texto].strip()
-            if segmento:
-                return segmento
+        inicio_texto = m.end()
+        fin_texto = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(comentario)
+        segmento = comentario[inicio_texto:fin_texto].strip()
+        if posiciones_incluidas and segmento:
+            bloques.append((posiciones_incluidas, segmento))
+    return bloques
 
+def _extraer_segmento_posicion(comentario: str, pos: int) -> str:
+    """Devuelve solo el segmento correspondiente a la posición 'pos'."""
+    bloques = _parsear_bloques_posicion(comentario)
+    if not bloques:
+        return comentario
+    for posiciones, segmento in bloques:
+        if pos in posiciones:
+            return segmento
     return comentario
+
+def _reordenar_posiciones_por_contenido(grupo: pd.DataFrame) -> dict:
+    """
+    Cuando el archivo subido NO trae columna de posición explícita y el comentario tiene bloques
+    pp(1-4) / sp(5) / tp(6), asocia cada fila con el bloque cuya descripción coincide mejor
+    (ej. ventilador -> sp(5), conector/cable -> tp(6), sellos/polypak/wiper -> pp(1-4))
+    y asigna las posiciones reales ordenadas. Devuelve {idx_fila: nueva_pos}.
+    """
+    notas = [n for n in grupo["Problema / Referencia"] if str(n).strip()]
+    if not notas:
+        return {}
+    bloques = _parsear_bloques_posicion(notas[0])
+    if len(bloques) <= 1:
+        return {}
+
+    total_pos_bloques = sum(len(b[0]) for b in bloques)
+    if total_pos_bloques != len(grupo):
+        return {}
+
+    sinonimos_tecnicos = {
+        "ventilador": ["ventilador", "cooler", "fan", "extractor"],
+        "cooler": ["ventilador", "cooler", "fan"],
+        "conector": ["conector", "cable", "ficha", "enchufe", "borne"],
+        "cable": ["conector", "cable", "ficha"],
+        "reparo": ["polypak", "polipak", "wiper", "sello", "reten", "o-ring", "oring", "junta", "guarnizione", "kit"],
+        "sello": ["polypak", "polipak", "wiper", "sello", "reten", "o-ring", "oring", "junta"],
+        "cilindro": ["polypak", "polipak", "wiper", "sello", "reten", "embolo", "vastago", "cilindro"],
+    }
+
+    asignaciones_bloque = {i: [] for i in range(len(bloques))}
+    filas_sin_match = []
+
+    for idx in grupo.index:
+        desc_norm = _normalizar_token_maquina(str(grupo.at[idx, "Descripción"]))
+        palabras_desc = set(re.findall(r"[a-z0-9]{3,}", desc_norm))
+
+        mejor_b = None
+        mejor_puntaje = 0
+
+        for b_idx, (_, seg_texto) in enumerate(bloques):
+            seg_norm = _normalizar_token_maquina(seg_texto)
+            palabras_seg = set(re.findall(r"[a-z0-9]{3,}", seg_norm))
+
+            puntaje = len(palabras_desc & palabras_seg) * 10
+            for p_seg in palabras_seg:
+                for clave, equivalentes in sinonimos_tecnicos.items():
+                    if clave in p_seg:
+                        if any(eq in desc_norm for eq in equivalentes):
+                            puntaje += 15
+
+            if puntaje > mejor_puntaje:
+                mejor_puntaje = puntaje
+                mejor_b = b_idx
+
+        if mejor_b is not None and mejor_puntaje > 0:
+            asignaciones_bloque[mejor_b].append(idx)
+        else:
+            filas_sin_match.append(idx)
+
+    # Completar bloques que aún tengan cupo con las filas sin coincidencia textual directa
+    for idx in filas_sin_match:
+        for b_idx, (pos_list, _) in enumerate(bloques):
+            if len(asignaciones_bloque[b_idx]) < len(pos_list):
+                asignaciones_bloque[b_idx].append(idx)
+                break
+
+    # Verificar que la cantidad de filas asignadas coincida exactamente con el cupo de cada bloque
+    for b_idx, (pos_list, _) in enumerate(bloques):
+        if len(asignaciones_bloque[b_idx]) != len(pos_list):
+            return {}
+
+    mapa_nuevas_pos = {}
+    for b_idx, (pos_list, _) in enumerate(bloques):
+        for idx_fila, pos_real in zip(asignaciones_bloque[b_idx], pos_list):
+            mapa_nuevas_pos[idx_fila] = pos_real
+
+    return mapa_nuevas_pos
 
 def _buscar_pestana_nissei(tonelaje: str, sub_num: Optional[str], pestanas_maquinas: list) -> Optional[str]:
     """Busca la pestaña Nissei exacta comparando combinaciones como '70-1', '70/1', '701', '250-2', '250/2', '2502'."""
@@ -419,7 +505,6 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     texto_raw = f"{segmento_pos} {descripcion}"
     texto_norm = _normalizar_token_maquina(texto_raw)
 
-    # Si menciona plurales genéricos sin distinguir ("huskys", "nisseis"), va a pedidos generales
     if re.search(r"\b(huskys|nisseis)\b", texto_norm):
         return defecto
 
@@ -429,7 +514,6 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
         reverse=True
     )
 
-    # Separar máquinas específicas de plantas generales
     pestanas_maquinas = [p for p in pestanas_validas if not _es_pestana_planta(p)]
     pestanas_plantas = [p for p in pestanas_validas if _es_pestana_planta(p)]
 
@@ -552,7 +636,6 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     if len(coincidencias_plantas) == 1:
         return coincidencias_plantas[0]
 
-    # Abreviaturas de planta como "p3" o "p4" cuando no hubo máquina
     m_p_abrev = re.search(r"\bp\s*(\d+(?:\.\d+)?)\b", texto_norm)
     if m_p_abrev:
         num_p = m_p_abrev.group(1)
@@ -566,19 +649,19 @@ def preclasificar_fila_rapida(texto_comentario: str, descripcion: str, lista_pes
     return defecto
 
 def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
-    """Normaliza columnas, fechas DD/MM/YYYY, propaga notas del documento y pre-asigna la máquina destino."""
+    """Normaliza columnas, fechas DD/MM/YYYY, propaga notas, alinea posiciones y pre-asigna la máquina destino."""
     mapa_cols = {}
     for col in df_crudo.columns:
-        c_low = str(col).lower().strip()
+        c_low = _quitar_acentos(str(col).lower().strip())
         if any(k in c_low for k in ["desc", "nombre", "repuesto"]):
             mapa_cols["descripcion"] = col
-        elif any(k in c_low for k in ["art", "cod", "material", "sku", "item"]) and "desc" not in c_low:
+        elif any(k in c_low for k in ["art", "cod", "material", "sku"]) and "desc" not in c_low:
             mapa_cols["nro_articulo"] = col
         elif any(k in c_low for k in ["doc", "pedido", "orden", "vale"]):
             mapa_cols["nro_documento"] = col
         elif any(k in c_low for k in ["fecha", "contab", "date"]):
             mapa_cols["fecha"] = col
-        elif any(k in c_low for k in ["pos", "linea", "renglon"]):
+        elif any(k in c_low for k in ["pos", "linea", "renglon", "item", "secuencia"]):
             mapa_cols["posicion"] = col
         elif any(k in c_low for k in ["cant", "qty", "unid"]):
             mapa_cols["cantidad"] = col
@@ -601,6 +684,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
     if "problema" not in mapa_cols and len(cols_lista) > 5:
         mapa_cols["problema"] = cols_lista[5]
 
+    tiene_columna_posicion = "posicion" in mapa_cols
     registros_base = []
     contador_por_doc = {}
 
@@ -621,7 +705,7 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
         if doc.endswith(".0"):
             doc = doc[:-2]
 
-        if "posicion" in mapa_cols and not pd.isna(row.get(mapa_cols["posicion"], None)):
+        if tiene_columna_posicion and not pd.isna(row.get(mapa_cols["posicion"], None)):
             try:
                 pos_item = int(float(str(row[mapa_cols["posicion"]]).strip()))
             except ValueError:
@@ -681,8 +765,8 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
 
     df_resultado = pd.DataFrame(registros_base)
 
-    # 1. Propagar nota/comentario del documento a todas sus posiciones ANTES de clasificar
     if not df_resultado.empty:
+        # 1. Propagar nota/comentario del documento a todas sus filas
         for doc_id, grupo in df_resultado.groupby("Nro. Documento", sort=False):
             if doc_id:
                 notas_no_vacias = [n for n in grupo["Problema / Referencia"] if n.strip()]
@@ -692,7 +776,20 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
                         if not df_resultado.at[idx, "Problema / Referencia"].strip():
                             df_resultado.at[idx, "Problema / Referencia"] = nota_completa
 
-        # 2. Clasificar todas las filas usando el segmento exacto de su Pos. (priorizando siempre máquina > planta)
+        # 2. Si el archivo no traía columna de Pos., alinear los ítems con los bloques pp(1-4)/sp(5)/tp(6)
+        if not tiene_columna_posicion:
+            for doc_id, grupo in df_resultado.groupby("Nro. Documento", sort=False):
+                if doc_id and len(grupo) > 1:
+                    mapa_pos = _reordenar_posiciones_por_contenido(grupo)
+                    for idx, nueva_pos in mapa_pos.items():
+                        df_resultado.at[idx, "Pos."] = nueva_pos
+
+            df_resultado = df_resultado.sort_values(
+                by=["Nro. Documento", "Pos."],
+                kind="stable"
+            ).reset_index(drop=True)
+
+        # 3. Clasificar todas las filas usando el segmento exacto de su Pos. (priorizando siempre máquina > planta)
         for idx in df_resultado.index:
             df_resultado.at[idx, "Máquina Destino"] = preclasificar_fila_rapida(
                 df_resultado.at[idx, "Problema / Referencia"],
@@ -702,6 +799,18 @@ def preparar_dataframe_base(df_crudo: pd.DataFrame, lista_pestanas: list) -> pd.
             )
 
     return df_resultado
+
+def recalcular_destinos_por_posicion(df_actual: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
+    """Recalcula Máquina Destino según la columna Pos. (útil si el usuario corrigió manualmente algún Pos.)."""
+    df_upd = df_actual.sort_values(by=["Nro. Documento", "Pos."], kind="stable").reset_index(drop=True)
+    for idx in df_upd.index:
+        df_upd.at[idx, "Máquina Destino"] = preclasificar_fila_rapida(
+            str(df_upd.at[idx, "Problema / Referencia"]),
+            str(df_upd.at[idx, "Descripción"]),
+            lista_pestanas,
+            int(df_upd.at[idx, "Pos."])
+        )
+    return df_upd
 
 def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) -> pd.DataFrame:
     """Refina la máquina destino priorizando SIEMPRE máquina > planta, limpia motivo y genera sinónimos."""
@@ -749,7 +858,7 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
 
         REGLA DE ORO (MÁXIMA PRIORIDAD — sin importar MAYÚSCULAS o minúsculas):
         - **SIEMPRE PRIORIZA LA MÁQUINA ESPECÍFICA POR ENCIMA DE LA PLANTA GENERAL**:
-          Si el comentario de una posición menciona tanto una máquina específica como una planta (por ejemplo: "SACMI CCM32 y FSM12L, planta 4", "ekou 2, planta 3", "husky 4, planta 3", "magplastic 3, planta 4", "sopladora z, planta 3"), DEBES elegir SIEMPRE la pestaña de la máquina específica ("sacmi CCM32", "ekou 2", "husky 4", "magplastic 3", "MAQUINA Z") y NUNCA la pestaña de la planta ("planta 4" / "planta 3").
+          Si el comentario de una posición menciona tanto una máquina específica como una planta (por ejemplo: "SACMI CCM32 y FSM12L, planta 4", "ekou 2, planta 3", "husky 4, planta 3", "magplastic 3, planta 4", "sopladora z, planta 3", "FSM, planta 4"), DEBES elegir SIEMPRE la pestaña de la máquina específica ("sacmi CCM32", "ekou 2", "husky 4", "magplastic 3", "MAQUINA Z", "FSM") y NUNCA la pestaña de la planta ("planta 4" / "planta 3").
           Solo usa una pestaña de planta ("planta 1", "planta 3", "planta 4", "Planta 5.1") cuando NO se mencione ninguna máquina específica en esa posición.
 
         REGLAS ESPECÍFICAS POR MÁQUINA:
@@ -767,7 +876,7 @@ def procesar_lote_pedidos_con_ia(df_base: pd.DataFrame, lista_pestanas: list) ->
         6. **HUSKY**:
            - "husky 4" / "HUSKY 4" -> pestaña exacta de Husky 4.
            - Si menciona un grupo genérico o varias máquinas a la vez sin distinguir por posición (ej. "huskys", "para uso en las maquinas nissei, husky y automa", "stock general planta 3"), asigna "pedidos generales" (o la planta general si solo habla de stock general de planta).
-        7. Interpreta los prefijos de posición dentro de "comentario_pedido":
+        7. Interpreta los prefijos de posición dentro de "comentario_pedido" y compáralos con "posicion_en_pedido" y "descripcion":
            - "pp(1):", "sp(2):", "tp(6):", o rangos "pp(1-4):", "sp(2,3):" indican a qué "posicion_en_pedido" pertenece cada máquina y motivo.
         8. Para CADA ítem debes generar obligatoriamente:
            - "id": el mismo entero recibido.
@@ -1247,7 +1356,7 @@ with tab_importar:
             resumen_texto = " | ".join([f"**{maq}:** {cant}" for maq, cant in conteo_destinos.items()])
             st.markdown(f"**Distribución prevista por pestaña:** {resumen_texto}")
 
-            st.caption("Revisa a qué máquina irá cada artículo. Puedes cambiar cualquier 'Máquina Destino' o celda haciendo doble clic antes de darle OK a cargar.")
+            st.caption("Revisa a qué máquina irá cada artículo. Si corriges manualmente algún número en 'Pos.', presiona 'Recalcular destinos según Pos.' para actualizar su máquina.")
 
             df_editado = st.data_editor(
                 df_actual,
@@ -1260,10 +1369,16 @@ with tab_importar:
                         options=list(maquinas.keys()),
                         required=True
                     ),
+                    "Pos.": st.column_config.NumberColumn("Pos.", min_value=1, step=1, format="%d"),
                     "Link Imagen": st.column_config.LinkColumn("Link Referencia")
                 },
                 key=f"editor_lote_final_{st.session_state['version_lote']}"
             )
+
+            if st.button("🔄 Recalcular destinos según Pos. editados", use_container_width=True):
+                st.session_state["df_lote_listo"] = recalcular_destinos_por_posicion(df_editado, list(maquinas.keys()))
+                st.session_state["version_lote"] += 1
+                st.rerun()
 
             st.divider()
             if st.button("✅ OK - Confirmar y Cargar Todos los Artículos en Google Sheets", type="primary", use_container_width=True):
