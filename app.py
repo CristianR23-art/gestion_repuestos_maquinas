@@ -39,6 +39,9 @@ try:
         h1, h2, h3, h4, p, label, span, .stMarkdown {
             color: #1E293B !important;
         }
+        div[data-testid="stAlert"] p, div[data-testid="stAlert"] span {
+            color: inherit !important;
+        }
         div[data-testid="stExpander"], div[data-testid="stForm"], div[data-testid="stMetric"] {
             background-color: #F5F1E8 !important;
             border: 1px solid #7DD3FC !important;
@@ -761,13 +764,12 @@ try:
 
     def guardar_lote_en_sheets_rapido(_gc, nombre_sheet: str, df_editado: pd.DataFrame) -> int:
         """
-        Inserta todas las filas agrupadas por pestaña en una única llamada batchUpdate
-        para evitar límites de cuota y caídas de memoria con archivos grandes.
+        1. Expande automáticamente el límite de filas (grid limits) en las pestañas que lo necesiten.
+        2. Inserta todas las filas agrupadas en una única petición values_batch_update.
         """
         ss = _gc.open(nombre_sheet)
         hojas_existentes = {ws.title: ws for ws in ss.worksheets()}
 
-        # Leemos el número actual de filas de todas las pestañas en una sola petición
         rangos = [f"'{t}'!A:A" for t in hojas_existentes]
         lote_col_a = ss.values_batch_get(rangos).get("valueRanges", [])
         siguiente_fila = {}
@@ -775,15 +777,13 @@ try:
             vals = vr.get("values", [])
             siguiente_fila[titulo] = len(vals) + 1 if vals else 2
 
-        data_batch = []
-        total_guardados = 0
-
+        filas_por_pestana = {}
         for nombre_pestana, grupo in df_editado.groupby("Máquina Destino", sort=False):
             pest = str(nombre_pestana).strip()
             if not pest or pest not in hojas_existentes:
                 continue
 
-            filas_a_insertar = []
+            lista_filas = []
             for _, r in grupo.iterrows():
                 art_str = str(r.get("Nro. Artículo", "")).strip()
                 desc_str = str(r.get("Descripción", "")).strip()
@@ -804,17 +804,40 @@ try:
                     cantidad=cant_num,
                     problema=str(r.get("Problema / Referencia", "")).strip()
                 )
-                filas_a_insertar.append(mov.to_sheet_row())
+                lista_filas.append(mov.to_sheet_row())
 
-            if filas_a_insertar:
-                fila_inicio = siguiente_fila[pest]
-                fila_fin = fila_inicio + len(filas_a_insertar) - 1
-                data_batch.append({
-                    "range": f"'{pest}'!A{fila_inicio}:H{fila_fin}",
-                    "values": filas_a_insertar
+            if lista_filas:
+                filas_por_pestana[pest] = lista_filas
+
+        # Verificar si alguna pestaña supera su límite actual de filas (row_count) y expandirla en lote
+        requests_expandir = []
+        for pest, lista_filas in filas_por_pestana.items():
+            ws = hojas_existentes[pest]
+            fila_inicio = siguiente_fila[pest]
+            fila_fin = fila_inicio + len(lista_filas) - 1
+            if fila_fin > ws.row_count:
+                filas_extra = (fila_fin - ws.row_count) + 100
+                requests_expandir.append({
+                    "appendDimension": {
+                        "sheetId": ws.id,
+                        "dimension": "ROWS",
+                        "length": filas_extra
+                    }
                 })
-                siguiente_fila[pest] = fila_fin + 1
-                total_guardados += len(filas_a_insertar)
+
+        if requests_expandir:
+            ss.batch_update({"requests": requests_expandir})
+
+        data_batch = []
+        total_guardados = 0
+        for pest, lista_filas in filas_por_pestana.items():
+            fila_inicio = siguiente_fila[pest]
+            fila_fin = fila_inicio + len(lista_filas) - 1
+            data_batch.append({
+                "range": f"'{pest}'!A{fila_inicio}:H{fila_fin}",
+                "values": lista_filas
+            })
+            total_guardados += len(lista_filas)
 
         if data_batch:
             ss.values_batch_update(
@@ -1364,7 +1387,6 @@ try:
                     else:
                         st.info("ℹ️ Vista previa inicial cargada. Presiona el botón azul para refinar con IA o edita manualmente abajo.")
 
-                # --- HERRAMIENTA DE ASIGNACIÓN MASIVA PARA EVITAR EDITAR DE A UNA ---
                 with st.expander("⚡ Cambio rápido masivo (para cambiar varios artículos a la vez sin saturar)", expanded=False):
                     cm1, cm2, cm3 = st.columns([1.2, 1.5, 1.3])
                     docs_unicos = sorted([d for d in df_actual["Nro. Documento"].unique() if str(d).strip()])
@@ -1398,7 +1420,7 @@ try:
                 resumen_texto = " | ".join([f"**{maq}:** {cant}" for maq, cant in conteo_destinos.items()])
                 st.markdown(f"**Distribución prevista por pestaña:** {resumen_texto}")
 
-                st.caption("Puedes editar directamente en la tabla o usar el cambio rápido masivo de arriba. Al terminar, presiona el botón verde/azul de confirmar carga.")
+                st.caption("Puedes editar directamente en la tabla o usar el cambio rápido masivo de arriba. Al terminar, presiona el botón de confirmar carga.")
 
                 df_editado = st.data_editor(
                     df_actual,
