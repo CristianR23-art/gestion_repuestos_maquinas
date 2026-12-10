@@ -81,7 +81,11 @@ try:
         </style>
     """, unsafe_allow_html=True)
 
-    # --- FUNCIONES AUXILIARES DE FECHA (DD/MM/YYYY) ---
+    # --- FUNCIONES AUXILIARES DE TEXTO Y FECHA (DD/MM/YYYY) ---
+    def _quitar_acentos(texto: str) -> str:
+        reemplazos = str.maketrans("áéíóúüñÁÉÍÓÚÜÑ", "aeiouunAEIOUUN")
+        return texto.translate(reemplazos)
+
     def parsear_fecha_ddmmyyyy(texto_fecha: str) -> Optional[date]:
         if not texto_fecha:
             return None
@@ -93,7 +97,7 @@ try:
                 continue
         return None
 
-    # --- MODELO POO LIGERO (__slots__ para reducir consumo de RAM) ---
+    # --- MODELO POO LIGERO ---
     @dataclass(slots=True)
     class MovimientoRepuesto:
         area_maquina: str
@@ -136,16 +140,45 @@ try:
         nombre: str
         repuestos: List[MovimientoRepuesto] = field(default_factory=list)
 
-        def buscar(self, consulta: str, umbral: int = 65) -> List[MovimientoRepuesto]:
-            if not consulta.strip():
+        def buscar(self, consulta: str, modo_aproximado: bool = False) -> List[MovimientoRepuesto]:
+            q_limpia = _quitar_acentos(consulta).lower().strip()
+            if not q_limpia:
                 return self.repuestos
-            resultados = []
-            q = consulta.lower().strip()
+
+            tokens = [t for t in re.split(r"\s+", q_limpia) if t]
+            exactos_codigo = []
+            coincidencias_todas_palabras = []
+            coincidencias_difusas = []
+
             for r in self.repuestos:
-                texto = f"{r.nro_articulo} {r.descripcion_articulo} {r.sinonimos} {r.problema}".lower()
-                if q in texto or fuzz.partial_ratio(q, texto) >= umbral:
-                    resultados.append(r)
-            return resultados
+                cod_norm = _quitar_acentos(r.nro_articulo).lower().strip()
+                desc_norm = _quitar_acentos(r.descripcion_articulo).lower()
+                sin_norm = _quitar_acentos(r.sinonimos).lower()
+                prob_norm = _quitar_acentos(r.problema).lower()
+                texto_completo = f"{cod_norm} {desc_norm} {sin_norm} {prob_norm}"
+
+                # 1. Prioridad máxima: coincidencia exacta o prefijo de código de artículo
+                if cod_norm == q_limpia or (len(q_limpia) >= 4 and cod_norm.startswith(q_limpia)):
+                    exactos_codigo.append(r)
+                    continue
+
+                # 2. Todas las palabras buscadas deben estar presentes en el registro (AND estricto)
+                if all(tok in texto_completo for tok in tokens):
+                    # Sub-prioridad si la frase exacta está en descripción o sinónimos
+                    if q_limpia in desc_norm or q_limpia in sin_norm:
+                        exactos_codigo.append(r)
+                    else:
+                        coincidencias_todas_palabras.append(r)
+                    continue
+
+                # 3. Solo si el usuario activa búsqueda aproximada (para errores de tipeo)
+                if modo_aproximado and len(q_limpia) >= 4:
+                    score = fuzz.token_set_ratio(q_limpia, f"{desc_norm} {sin_norm}")
+                    if score >= 85:
+                        coincidencias_difusas.append((score, r))
+
+            coincidencias_difusas.sort(key=lambda x: x[0], reverse=True)
+            return exactos_codigo + coincidencias_todas_palabras + [item[1] for item in coincidencias_difusas]
 
     # --- CONEXIÓN A GOOGLE SHEETS, DRIVE Y GEMINI ---
     SCOPES = [
@@ -319,10 +352,6 @@ try:
             raise ultimo_error
 
         return respuesta.text.strip().rstrip(".")
-
-    def _quitar_acentos(texto: str) -> str:
-        reemplazos = str.maketrans("áéíóúüñÁÉÍÓÚÜÑ", "aeiouunAEIOUUN")
-        return texto.translate(reemplazos)
 
     def _normalizar_token_maquina(texto: str) -> str:
         t = _quitar_acentos(texto).lower().strip()
@@ -1006,7 +1035,6 @@ try:
             st.rerun()
         st.caption("Presiona este botón si agregaste pestañas nuevas en Google Sheets o quieres actualizar al instante.")
 
-    # Navegación por módulo activo (evita ejecutar los 4 módulos en memoria al mismo tiempo)
     seccion_activa = st.radio(
         "Seleccionar módulo:",
         [
@@ -1021,7 +1049,7 @@ try:
     st.divider()
 
     # ==============================================================================
-    # MÓDULO 1: BUSCADOR CON FILTRO DE FECHAS (DD/MM/YYYY) + IA
+    # MÓDULO 1: BUSCADOR PRECISO CON FILTROS COMBINABLES Y VISTA AGRUPADA
     # ==============================================================================
     if seccion_activa == "🔍 Buscar Repuestos":
         col1, col2 = st.columns([1, 2])
@@ -1030,16 +1058,22 @@ try:
             seleccion = st.selectbox("Seleccionar Máquina / Área:", opciones)
         with col2:
             texto_busqueda = st.text_input(
-                "Buscar por código, descripción, sinónimo o síntoma de falla:",
-                placeholder="Ej: rodamiento 6205, fuga de aire en cilindro, sensor inductivo..."
+                "Buscar por descripción, sinónimo o falla (exige todas las palabras):",
+                placeholder="Ej: rodamiento 6205  |  cilindro festo  |  sensor inductivo"
             )
 
-        col_fecha1, col_fecha2 = st.columns([1, 2])
-        with col_fecha1:
-            filtrar_fecha_busqueda = st.checkbox("📅 Filtrar búsqueda por fechas", value=False)
-        with col_fecha2:
+        # Filtros específicos para acotar rápido pedidos generales o grandes
+        col_f_doc, col_f_art, col_f_fecha_chk, col_f_fecha_in = st.columns([1.1, 1.1, 0.9, 1.4])
+        with col_f_doc:
+            filtro_doc = st.text_input("Filtrar por Nro. Pedido / Doc.:", placeholder="Ej: 4500123...")
+        with col_f_art:
+            filtro_art = st.text_input("Filtrar por Código Artículo:", placeholder="Ej: 10000746...")
+        with col_f_fecha_chk:
+            st.write("")
+            filtrar_fecha_busqueda = st.checkbox("📅 Fechas", value=False)
+        with col_f_fecha_in:
             rango_busqueda = st.date_input(
-                "Rango de fechas (Desde - Hasta):",
+                "Desde - Hasta:",
                 value=(fecha_min_global, fecha_max_global),
                 min_value=fecha_min_global,
                 max_value=fecha_max_global,
@@ -1048,22 +1082,51 @@ try:
                 key="fecha_busqueda_principal"
             )
 
-        col_ia1, col_ia2 = st.columns([1, 2])
-        with col_ia1:
-            usar_ia = st.toggle("🤖 Activar Asistente de IA", value=False)
-        with col_ia2:
+        col_opt1, col_opt2, col_opt3, col_opt4 = st.columns([1.2, 1.3, 1, 1.5])
+        with col_opt1:
+            agrupar_por_articulo = st.checkbox(
+                "📦 Agrupar por Artículo (sin repetidos)",
+                value=False,
+                help="Resume los pedidos repetidos mostrando cantidad total, veces pedido y máquinas."
+            )
+        with col_opt2:
+            busqueda_aproximada = st.checkbox(
+                "🔤 Tolerar errores de tipeo",
+                value=False,
+                help="Actívalo solo si no recuerdas cómo se escribe exactamente la palabra."
+            )
+        with col_opt3:
+            usar_ia = st.toggle("🤖 Asistente IA", value=False)
+        with col_opt4:
             foto_busqueda = st.file_uploader(
-                "Buscar por foto del repuesto (IA):",
+                "Buscar por foto (IA):",
                 type=["jpg", "jpeg", "png"],
-                disabled=not usar_ia
+                disabled=not usar_ia,
+                label_visibility="collapsed"
             )
 
+        # 1. Universo inicial por máquina
         universo_repuestos = []
         if seleccion == "TODAS LAS MÁQUINAS":
             for m in maquinas.values():
                 universo_repuestos.extend(m.repuestos)
         else:
             universo_repuestos = maquinas[seleccion].repuestos
+
+        # 2. Aplicar filtros exactos previos (Doc, Artículo, Fechas)
+        if filtro_doc.strip():
+            doc_q = filtro_doc.strip().lower()
+            universo_repuestos = [
+                r for r in universo_repuestos
+                if doc_q in str(r.nro_documento).lower()
+            ]
+
+        if filtro_art.strip():
+            art_q = filtro_art.strip().lower()
+            universo_repuestos = [
+                r for r in universo_repuestos
+                if art_q in str(r.nro_articulo).lower()
+            ]
 
         if filtrar_fecha_busqueda and isinstance(rango_busqueda, tuple) and len(rango_busqueda) == 2:
             f_inicio, f_fin = rango_busqueda
@@ -1072,6 +1135,7 @@ try:
                 if r.fecha_obj is not None and (f_inicio <= r.fecha_obj <= f_fin)
             ]
 
+        # 3. Búsqueda por texto o IA
         resultados_totales = []
 
         if usar_ia and (texto_busqueda.strip() or foto_busqueda is not None):
@@ -1107,49 +1171,106 @@ try:
                         vistos.add(id_fila)
 
                 if not resultados_totales and palabras_ia:
+                    maq_temp = AreaOMaquina(nombre="FiltroIA", repuestos=universo_repuestos)
                     for kw in palabras_ia:
-                        for r in universo_repuestos:
+                        for r in maq_temp.buscar(kw, modo_aproximado=False):
                             id_fila = (r.area_maquina, r.nro_documento, r.nro_articulo, r.fecha_contabilizacion)
-                            texto_r = f"{r.nro_articulo} {r.descripcion_articulo} {r.sinonimos} {r.problema}".lower()
-                            if (kw in texto_r or fuzz.partial_ratio(kw, texto_r) >= 70) and id_fila not in vistos:
+                            if id_fila not in vistos:
                                 resultados_totales.append(r)
                                 vistos.add(id_fila)
 
             except Exception as e:
-                st.warning(f"No se pudo completar el análisis con IA ({e}). Mostrando búsqueda por similitud estándar.")
+                st.warning(f"No se pudo completar el análisis con IA ({e}). Mostrando búsqueda precisa estándar.")
                 maq_temp = AreaOMaquina(nombre="Filtro", repuestos=universo_repuestos)
-                resultados_totales = maq_temp.buscar(texto_busqueda)
+                resultados_totales = maq_temp.buscar(texto_busqueda, modo_aproximado=busqueda_aproximada)
         else:
             maq_temp = AreaOMaquina(nombre="Filtro", repuestos=universo_repuestos)
-            resultados_totales = maq_temp.buscar(texto_busqueda)
+            resultados_totales = maq_temp.buscar(texto_busqueda, modo_aproximado=busqueda_aproximada)
 
         total_encontrados = len(resultados_totales)
-        limite_mostrar = 300
-        if total_encontrados > limite_mostrar:
-            st.write(f"**{total_encontrados}** registros encontrados (mostrando los primeros {limite_mostrar} para optimizar memoria; filtra por máquina o palabra clave para acotar).")
-        else:
-            st.write(f"**{total_encontrados}** registros encontrados")
 
         if resultados_totales:
-            datos_tabla = [
-                {
-                    "Máquina/Área": r.area_maquina,
-                    "Doc.": r.nro_documento,
-                    "Fecha": r.fecha_contabilizacion,
-                    "Artículo": r.nro_articulo,
-                    "Descripción": r.descripcion_articulo,
-                    "Sinónimos": r.sinonimos,
-                    "Cant.": r.cantidad,
-                    "Problema": r.problema,
-                    "Referencia": r.obtener_link()
-                }
-                for r in resultados_totales[:limite_mostrar]
-            ]
-            st.dataframe(
-                datos_tabla,
-                width="stretch",
-                column_config={"Referencia": st.column_config.LinkColumn("Ver Imagen / Ref.")}
-            )
+            if agrupar_por_articulo:
+                # Vista resumida por artículo único
+                resumen_art = {}
+                for r in resultados_totales:
+                    clave = r.nro_articulo.strip() or r.descripcion_articulo.strip()
+                    if clave not in resumen_art:
+                        resumen_art[clave] = {
+                            "Artículo": r.nro_articulo,
+                            "Descripción": r.descripcion_articulo,
+                            "Sinónimos": r.sinonimos,
+                            "Cant. Total": 0.0,
+                            "Pedidos": 0,
+                            "Máquinas / Áreas": set(),
+                            "Última Fecha": r.fecha_contabilizacion,
+                            "_fecha_max": r.fecha_obj or date.min,
+                            "Referencia": r.obtener_link()
+                        }
+                    item = resumen_art[clave]
+                    item["Cant. Total"] += r.cantidad
+                    item["Pedidos"] += 1
+                    item["Máquinas / Áreas"].add(r.area_maquina)
+                    if r.fecha_obj and r.fecha_obj > item["_fecha_max"]:
+                        item["_fecha_max"] = r.fecha_obj
+                        item["Última Fecha"] = r.fecha_contabilizacion
+
+                lista_resumida = sorted(
+                    resumen_art.values(),
+                    key=lambda x: (x["Pedidos"], x["Cant. Total"]),
+                    reverse=True
+                )
+                st.write(f"**{len(lista_resumida)}** artículos distintos encontrados (agrupados desde **{total_encontrados}** movimientos)")
+
+                datos_tabla = [
+                    {
+                        "Artículo": it["Artículo"],
+                        "Descripción": it["Descripción"],
+                        "Sinónimos": it["Sinónimos"],
+                        "Cant. Total": it["Cant. Total"],
+                        "Pedidos": it["Pedidos"],
+                        "Máquinas / Áreas": ", ".join(sorted(it["Máquinas / Áreas"])),
+                        "Última Fecha": it["Última Fecha"],
+                        "Referencia": it["Referencia"]
+                    }
+                    for it in lista_resumida[:300]
+                ]
+                st.dataframe(
+                    datos_tabla,
+                    width="stretch",
+                    column_config={"Referencia": st.column_config.LinkColumn("Ver Imagen / Ref.")}
+                )
+            else:
+                limite_mostrar = 300
+                if total_encontrados > limite_mostrar:
+                    st.write(
+                        f"**{total_encontrados}** registros encontrados (mostrando los primeros {limite_mostrar}; "
+                        f"activa **'Agrupar por Artículo'** o filtra por pedido/código para acotar)."
+                    )
+                else:
+                    st.write(f"**{total_encontrados}** registros encontrados")
+
+                datos_tabla = [
+                    {
+                        "Máquina/Área": r.area_maquina,
+                        "Doc.": r.nro_documento,
+                        "Fecha": r.fecha_contabilizacion,
+                        "Artículo": r.nro_articulo,
+                        "Descripción": r.descripcion_articulo,
+                        "Sinónimos": r.sinonimos,
+                        "Cant.": r.cantidad,
+                        "Problema": r.problema,
+                        "Referencia": r.obtener_link()
+                    }
+                    for r in resultados_totales[:limite_mostrar]
+                ]
+                st.dataframe(
+                    datos_tabla,
+                    width="stretch",
+                    column_config={"Referencia": st.column_config.LinkColumn("Ver Imagen / Ref.")}
+                )
+        else:
+            st.warning("No se encontraron repuestos que coincidan con los filtros seleccionados.")
 
     # ==============================================================================
     # MÓDULO 2: CARGAR NUEVO REPUESTO / MOVIMIENTO (CON GENERADOR DE SINÓNIMOS IA)
